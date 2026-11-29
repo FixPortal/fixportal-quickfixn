@@ -43,14 +43,28 @@ jobs:
       run: dotnet test --no-build --verbosity normal UnitTests --blame-hang-timeout 30s --blame-hang-dump-type none
 
   acceptance:
-    name: Acceptance tests
+    name: Acceptance tests (${{ matrix.shard }})
     # Adversarial finding R10 (2026-08-23): the acceptance suite had left every merge-blocking
     # lane — invisible to assert_gate_coverage.py precisely because it left the workflow the
     # checker audits. On a FIX engine this is the wire-level integration coverage; it belongs
-    # in the gate. Reinstated as its own job so its 45-minute budget does not inflate the
-    # build job's timeout.
+    # in the gate. Reinstated as its own job so it does not inflate the build job's timeout.
+    #
+    # Two shards, because one run measured 641-700 s (11 to 12 minutes, `gh run view` on
+    # fpsim pushes and PR runs, 2026-11-24..29) against the 10-minute required-job budget:
+    # about 150 s of that is checkout, restore and build, repeated per shard, and about
+    # 550 s is the tests (Fix40..Fix43 ~55 s each, Fix44 and Fix50* ~56-59 s each, Misc ~98 s).
+    # The second shard is the COMPLEMENT of the first, so a new test class can never fall
+    # in neither: it lands in `rest`.
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: fix40-43
+            filter: 'FullyQualifiedName~Fix40Test|FullyQualifiedName~Fix41Test|FullyQualifiedName~Fix42Test|FullyQualifiedName~Fix43Test'
+          - shard: rest
+            filter: 'FullyQualifiedName!~Fix40Test&FullyQualifiedName!~Fix41Test&FullyQualifiedName!~Fix42Test&FullyQualifiedName!~Fix43Test'
     permissions:
       contents: read
     steps:
@@ -66,7 +80,9 @@ jobs:
       # No --blame-hang-timeout here (unlike the unit-test step): several acceptance
       # definitions legitimately idle for a full HeartBtInt (30s+) waiting to observe a
       # TestRequest/Heartbeat, so a 30s inactivity abort kills healthy tests.
-      run: dotnet test --no-restore --verbosity normal AcceptanceTest
+      env:
+        TEST_FILTER: ${{ matrix.filter }}
+      run: dotnet test --no-restore --verbosity normal AcceptanceTest --filter "$TEST_FILTER"
 
   publish:
     name: Publish Package (GitHub NuGet)
