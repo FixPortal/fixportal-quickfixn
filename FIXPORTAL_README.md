@@ -127,7 +127,7 @@ The packable projects — `QuickFIXn/QuickFix.csproj` (`FixPortal.QuickFIXn.Core
 `DataDictionaries/FixPortal.QuickFIXn.DataDictionaries.csproj` (10 in total) — each carry their own
 `<Version>` and a `<PackageId>` of the form `FixPortal.QuickFIXn.*`. The versions are not kept in
 lockstep: bump a project when its shipped content changes (for example Core is at
-`1.14.1-fixportal.13`, the Messages projects at `.8`, DataDictionaries at `.10`). After an upstream
+`1.14.1-fixportal.13`, the Messages projects at `.8`, DataDictionaries at `.11`). After an upstream
 merge, move to the new base such as `1.15.0-fixportal.1`. `scripts/Bump-Versions.ps1` is upstream's script;
 it covers Core and the Messages projects but not DataDictionaries, which must be edited by hand.
 
