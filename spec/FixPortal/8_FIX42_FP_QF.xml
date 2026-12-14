@@ -48,6 +48,8 @@
 				<field name="RefMsgType" required="N" />
 				<field name="MsgDirection" required="N" />
 			</group>
+			<field name="Username" required="N" />
+			<field name="Password" required="N" />
 		</message>
 		<message name="TestRequest" msgtype="1" msgcat="admin">
 			<field name="TestReqID" required="Y" />
@@ -3091,6 +3093,8 @@
 			<value enum="R" description="RISKLESS_PRINCIPAL" />
 			<value enum="W" description="AGENT_FOR_OTHER_MEMBER" />
 		</field>		
+		<field number="553" name="Username" type="STRING" />
+		<field number="554" name="Password" type="STRING" />
 		<field number="555" name="NoLegs" type="NUMINGROUP" />
 		<field number="574" name="MatchType" type="STRING" >
 			<value enum="A1" description="A1" />
