@@ -363,6 +363,7 @@
 			<field name="ClOrdID" required="N" />
 			<field name="OrigClOrdID" required="N" />
 			<field name="ClOrdLinkID" required="N" />
+			<field name="OrdStatusReqID" required="N" />
 			<field name="HostCrossID" required="N" />
 			<field name="TotNumReports" required="N" />
 			<component name="Parties" required="N" />
