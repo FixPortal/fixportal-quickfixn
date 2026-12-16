@@ -438,6 +438,26 @@ public class SessionTest : SessionTestBase
     }
 
     [Test]
+    public void LogonReply_ToPeerAcknowledgingOurReset_DoesNotEchoFlag()
+    {
+        Logon();
+        _responder.MsgLookup.Remove(MsgType.LOGON);
+        var reset = new QuickFix.FIX42.Logon();
+        reset.SetField(new EncryptMethod(EncryptMethod.NONE));
+        reset.SetField(new HeartBtInt(1));
+        reset.SetField(new ResetSeqNumFlag(true));
+        _session!.Send(reset);
+        _responder.MsgLookup.Remove(MsgType.LOGON);
+
+        var acknowledgement = new QuickFix.FIX42.Logon();
+        acknowledgement.SetField(new ResetSeqNumFlag(true));
+        SendLogon(acknowledgement, 1);
+
+        var reply = _responder.MsgLookup[MsgType.LOGON].Single();
+        Assert.That(reply.IsSetField(Tags.ResetSeqNumFlag), Is.False);
+    }
+
+    [Test]
     public void TestMaxMessagesInResendRequest()
     {
         // Default
