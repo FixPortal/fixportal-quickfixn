@@ -1745,6 +1745,9 @@ public class Session : IDisposable
             logon.SetField(new Fields.DefaultApplVerID(SenderDefaultApplVerID));
         if (EnableLastMsgSeqNumProcessed)
             logon.Header.SetField(new Fields.LastMsgSeqNumProcessed(otherLogon.Header.GetULong(Tags.MsgSeqNum)));
+        // FP Enhancement: 2026-12-16 — acknowledge the peer's reset by echoing ResetSeqNumFlag=Y, as the FIX session protocol requires.
+        if (_state.ReceivedReset)
+            logon.SetField(new Fields.ResetSeqNumFlag(true));
 
         InitializeHeader(logon);
         _state.SentLogon = SendRaw(logon);
