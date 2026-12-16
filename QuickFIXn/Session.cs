@@ -1009,13 +1009,14 @@ public class Session : IDisposable
     {
         _state.ReceivedReset = logon.IsSetField(ResetSeqNumFlag.TAG) && logon.GetBoolean(ResetSeqNumFlag.TAG);
 
-        // FP Enhancement: 2026-12-16 — the peer's flag acknowledges our reset only while nothing has arrived since it;
-        // after that it is a new request, even if our reset was never acknowledged.
-        bool peerRequestsReset = _state.ReceivedReset && !(_state.SentReset && _state.NextTargetMsgSeqNum == 1);
-        bool resetOnLogon = IsAcceptor && ResetOnLogon;
-
         if (RefreshOnLogon)
             Refresh();
+
+        // FP Enhancement: 2026-12-16 — after our own reset, the peer's flag acknowledges it, unless the Logon is numbered
+        // below what we expect: the peer has then started over again, so it is a new request.
+        bool peerRequestsReset = _state.ReceivedReset
+            && (!_state.SentReset || IsTargetTooLow(logon.Header.GetULong(Fields.Tags.MsgSeqNum)));
+        bool resetOnLogon = IsAcceptor && ResetOnLogon;
 
         // FP Enhancement: 2026-12-16 — check the Logon (including the application's authentication in FromAdmin) before
         // resetting anything, so a refused Logon cannot wipe the session. A Logon that resets is numbered afresh, so it

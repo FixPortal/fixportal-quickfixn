@@ -525,6 +525,25 @@ public class SessionTest : SessionTestBase
         Assert.That(_session.NextSenderMsgSeqNum, Is.EqualTo(2));
     }
 
+    [Test]
+    public void LateAcknowledgementOfOurReset_DoesNotResetAgain()
+    {
+        Logon();
+        var ours = ResetLogon(true);
+        ours.SetField(new EncryptMethod(EncryptMethod.NONE));
+        ours.SetField(new HeartBtInt(1));
+        _session!.Send(ours);
+        _seqNum = 1;
+        SendNOSMessage();
+        _responder.MsgLookup.Remove(MsgType.LOGON);
+        var sender = _session.NextSenderMsgSeqNum;
+
+        SendLogon(ResetLogon(true), 2);
+
+        Assert.That(_responder.MsgLookup[MsgType.LOGON].Single().Header.GetULong(Tags.MsgSeqNum), Is.EqualTo(sender));
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(3));
+    }
+
     private static QuickFix.FIX42.Logon ResetLogon(bool reset)
     {
         var logon = new QuickFix.FIX42.Logon();
