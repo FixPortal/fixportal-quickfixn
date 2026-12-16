@@ -397,6 +397,46 @@ public class SessionTest : SessionTestBase
         Assert.That(rr.Header.GetULong(QuickFix.Fields.Tags.LastMsgSeqNumProcessed), Is.EqualTo(800));
     }
 
+    [TestCase(true, false)]
+    [TestCase(false, false)]
+    [TestCase(true, true)]
+    [TestCase(false, true)]
+    public void LogonReply_EchoesResetSeqNumFlagOnlyWhenPeerSentIt(bool peerResets, bool resetOnLogon)
+    {
+        _session!.ResetOnLogon = resetOnLogon;
+        var logon = new QuickFix.FIX42.Logon();
+        if (peerResets)
+            logon.SetField(new ResetSeqNumFlag(true));
+
+        SendLogon(logon);
+
+        var reply = _responder.MsgLookup[MsgType.LOGON].Single();
+        Assert.That(reply.IsSetField(Tags.ResetSeqNumFlag), Is.EqualTo(peerResets));
+        if (peerResets)
+            Assert.That(reply.GetBoolean(Tags.ResetSeqNumFlag), Is.True);
+        Assert.That(reply.Header.GetULong(Tags.MsgSeqNum), Is.EqualTo(1));
+        Assert.That(_session.NextSenderMsgSeqNum, Is.EqualTo(2));
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(2));
+    }
+
+    [Test]
+    public void LogonReply_ToMidSessionReset_EchoesFlagAndRestartsBothSequences()
+    {
+        Logon();
+        SendNOSMessage();
+        _responder.MsgLookup.Remove(MsgType.LOGON);
+
+        var logon = new QuickFix.FIX42.Logon();
+        logon.SetField(new ResetSeqNumFlag(true));
+        SendLogon(logon, 1);
+
+        var reply = _responder.MsgLookup[MsgType.LOGON].Single();
+        Assert.That(reply.GetBoolean(Tags.ResetSeqNumFlag), Is.True);
+        Assert.That(reply.Header.GetULong(Tags.MsgSeqNum), Is.EqualTo(1));
+        Assert.That(_session!.NextSenderMsgSeqNum, Is.EqualTo(2));
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(2));
+    }
+
     [Test]
     public void TestMaxMessagesInResendRequest()
     {
