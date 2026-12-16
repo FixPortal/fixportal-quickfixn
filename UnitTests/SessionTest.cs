@@ -457,6 +457,82 @@ public class SessionTest : SessionTestBase
         Assert.That(reply.IsSetField(Tags.ResetSeqNumFlag), Is.False);
     }
 
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public void RefusedLogon_LeavesSequenceNumbersAlone(bool peerResets, bool resetOnLogon)
+    {
+        Logon();
+        SendNOSMessage();
+        _session!.ResetOnLogon = resetOnLogon;
+        var target = _session.NextTargetMsgSeqNum;
+        var sender = _session.NextSenderMsgSeqNum;
+        _application.FromAdminException = new QuickFix.RejectLogon("Logon authentication failed");
+
+        SendLogon(ResetLogon(peerResets), 1);
+
+        Assert.That(SENT_LOGOUT() && DISCONNECTED());
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(target));
+        Assert.That(_session.NextSenderMsgSeqNum, Is.EqualTo(sender + 1), "only the Logout takes a number");
+    }
+
+    [Test]
+    public void ResetLogon_WithBadSendingTime_LeavesSequenceNumbersAlone()
+    {
+        Logon();
+        SendNOSMessage();
+        _session!.CheckLatency = true;
+        var target = _session.NextTargetMsgSeqNum;
+        var logon = ResetLogon(true);
+        logon.Header.SetField(new TargetCompID(_sessionId.SenderCompID));
+        logon.Header.SetField(new SenderCompID(_sessionId.TargetCompID));
+        logon.Header.SetField(new MsgSeqNum(1));
+        logon.Header.SetField(new SendingTime(DateTime.UtcNow.AddHours(-1)));
+        logon.SetField(new HeartBtInt(1));
+
+        _session.Next(logon.ConstructString());
+
+        Assert.That(_session.NextTargetMsgSeqNum, Is.GreaterThanOrEqualTo(target));
+    }
+
+    [Test]
+    public void ResetLogon_NumberedAboveOne_IsAcceptedWithoutAskingForOldMessages()
+    {
+        SendLogon(ResetLogon(true), 5);
+
+        Assert.That(SENT_RESEND_REQUEST(), Is.False);
+        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(6));
+        Assert.That(_responder.MsgLookup[MsgType.LOGON].Single().GetBoolean(Tags.ResetSeqNumFlag), Is.True);
+    }
+
+    [Test]
+    public void PeerReset_AfterOurUnacknowledgedReset_IsHonoured()
+    {
+        Logon();
+        var ours = ResetLogon(true);
+        ours.SetField(new EncryptMethod(EncryptMethod.NONE));
+        ours.SetField(new HeartBtInt(1));
+        _session!.Send(ours);
+        _seqNum = 1;
+        SendNOSMessage();
+        _responder.MsgLookup.Remove(MsgType.LOGON);
+
+        SendLogon(ResetLogon(true), 1);
+
+        var reply = _responder.MsgLookup[MsgType.LOGON].Single();
+        Assert.That(reply.IsSetField(Tags.ResetSeqNumFlag), Is.True);
+        Assert.That(reply.Header.GetULong(Tags.MsgSeqNum), Is.EqualTo(1));
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(2));
+        Assert.That(_session.NextSenderMsgSeqNum, Is.EqualTo(2));
+    }
+
+    private static QuickFix.FIX42.Logon ResetLogon(bool reset)
+    {
+        var logon = new QuickFix.FIX42.Logon();
+        if (reset)
+            logon.SetField(new ResetSeqNumFlag(true));
+        return logon;
+    }
+
     [Test]
     public void TestMaxMessagesInResendRequest()
     {

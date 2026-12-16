@@ -1009,29 +1009,18 @@ public class Session : IDisposable
     {
         _state.ReceivedReset = logon.IsSetField(ResetSeqNumFlag.TAG) && logon.GetBoolean(ResetSeqNumFlag.TAG);
 
-        if (_state.ReceivedReset)
-        {
-            Log.Log(LogLevel.Information, "Sequence numbers reset due to ResetSeqNumFlag=Y");
-            if (!_state.SentReset)
-            {
-                _state.Reset("Reset requested by counterparty");
-                _resentTracker.Clear();
-                // FP Enhancement: 2026-08-10 — drop resend history before the peer reuses sequence numbers.
-                ClearResentOutboundHistory();
-            }
-        }
+        // FP Enhancement: 2026-12-16 — the peer's flag acknowledges our reset only while nothing has arrived since it;
+        // after that it is a new request, even if our reset was never acknowledged.
+        bool peerRequestsReset = _state.ReceivedReset && !(_state.SentReset && _state.NextTargetMsgSeqNum == 1);
+        bool resetOnLogon = IsAcceptor && ResetOnLogon;
 
-        if (IsAcceptor && ResetOnLogon)
-        {
-            _state.Reset("ResetOnLogon");
-            _resentTracker.Clear();
-            // FP Enhancement: 2026-08-10 — drop resend history before acceptor logon reset reuses sequence numbers.
-            ClearResentOutboundHistory();
-        }
         if (RefreshOnLogon)
             Refresh();
 
-        if (!Verify(logon, false, true))
+        // FP Enhancement: 2026-12-16 — check the Logon (including the application's authentication in FromAdmin) before
+        // resetting anything, so a refused Logon cannot wipe the session. A Logon that resets is numbered afresh, so it
+        // is not checked against the old sequence.
+        if (!Verify(logon, false, !(peerRequestsReset || resetOnLogon)))
             return;
 
         if (!IsGoodTime(logon))
@@ -1039,6 +1028,26 @@ public class Session : IDisposable
             Log.Log(LogLevel.Error, "Logon has bad sending time");
             Disconnect("bad sending time");
             return;
+        }
+
+        if (_state.ReceivedReset)
+            Log.Log(LogLevel.Information, "Sequence numbers reset due to ResetSeqNumFlag=Y");
+
+        if (peerRequestsReset)
+        {
+            _state.Reset("Reset requested by counterparty");
+            _state.SentReset = false;
+            _resentTracker.Clear();
+            // FP Enhancement: 2026-08-10 — drop resend history before the peer reuses sequence numbers.
+            ClearResentOutboundHistory();
+        }
+
+        if (resetOnLogon)
+        {
+            _state.Reset("ResetOnLogon");
+            _resentTracker.Clear();
+            // FP Enhancement: 2026-08-10 — drop resend history before acceptor logon reset reuses sequence numbers.
+            ClearResentOutboundHistory();
         }
 
         _state.ReceivedLogon = true;
@@ -1056,7 +1065,12 @@ public class Session : IDisposable
         _state.ReceivedReset = false;
 
         SeqNumType msgSeqNum = logon.Header.GetULong(Fields.Tags.MsgSeqNum);
-        if (IsTargetTooHigh(msgSeqNum) && !_state.ReceivedReset)
+        if (peerRequestsReset)
+        {
+            // FP Enhancement: 2026-12-16 — the new sequence starts at this Logon, whatever its number; nothing before it is missing.
+            _state.NextTargetMsgSeqNum = msgSeqNum + 1;
+        }
+        else if (IsTargetTooHigh(msgSeqNum))
         {
             DoTargetTooHigh(logon, msgSeqNum);
         }
