@@ -21,15 +21,17 @@ public class SessionTest : SessionTestBase
 
     private sealed class RejectingStore : IMessageStore
     {
+        public bool RejectSends { get; init; } = true;
+        public SeqNumType HighestTarget { get; init; } = SeqNumType.MaxValue;
         private readonly MemoryStore _inner = new();
 
         public void Get(SeqNumType startSeqNum, SeqNumType endSeqNum, List<string> messages) => _inner.Get(startSeqNum, endSeqNum, messages);
         public bool Set(SeqNumType msgSeqNum, string msg) => _inner.Set(msgSeqNum, msg);
         public SeqNumType NextSenderMsgSeqNum { get => _inner.NextSenderMsgSeqNum; set => _inner.NextSenderMsgSeqNum = value; }
-        public SeqNumType NextTargetMsgSeqNum { get => _inner.NextTargetMsgSeqNum; set => _inner.NextTargetMsgSeqNum = value; }
+        public SeqNumType NextTargetMsgSeqNum { get => _inner.NextTargetMsgSeqNum; set => _inner.NextTargetMsgSeqNum = value <= HighestTarget ? value : throw new OverflowException(); }
         public void IncrNextSenderMsgSeqNum() => _inner.IncrNextSenderMsgSeqNum();
         public void IncrNextTargetMsgSeqNum() => _inner.IncrNextTargetMsgSeqNum();
-        public bool SetAndIncrNextSenderMsgSeqNum(SeqNumType msgSeqNum, string msg) => false;
+        public bool SetAndIncrNextSenderMsgSeqNum(SeqNumType msgSeqNum, string msg) => !RejectSends && ((IMessageStore)_inner).SetAndIncrNextSenderMsgSeqNum(msgSeqNum, msg);
         public DateTime? CreationTime => _inner.CreationTime;
         public void Reset() => _inner.Reset();
         public void Refresh() => _inner.Refresh();
@@ -505,6 +507,79 @@ public class SessionTest : SessionTestBase
         Assert.That(SENT_RESEND_REQUEST(), Is.False);
         Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(6));
         Assert.That(_responder.MsgLookup[MsgType.LOGON].Single().GetBoolean(Tags.ResetSeqNumFlag), Is.True);
+    }
+
+    [TestCase(0UL, true, false)]
+    [TestCase(0UL, false, true)]
+    [TestCase(ulong.MaxValue, true, false)]
+    public void ResetLogon_WithANumberThatCannotStartASequence_IsRefusedBeforeAnythingIsReset(
+        SeqNumType number, bool peerResets, bool resetOnLogon)
+    {
+        Logon();
+        SendNOSMessage();
+        _session!.Disconnect("test");
+        _session.SetResponder(_responder = new SessionTestSupport.MockResponder());
+        _session.ResetOnLogon = resetOnLogon;
+        var target = _session.NextTargetMsgSeqNum;
+
+        var logon = CreateLogon();
+        logon.Header.SetField(new MsgSeqNum(number));
+        if (peerResets)
+            logon.SetField(new ResetSeqNumFlag(true));
+        _session.Next(logon.ConstructString());
+
+        Assert.That(_responder.MsgLookup.ContainsKey(MsgType.LOGON), Is.False);
+        Assert.That(DISCONNECTED());
+        Assert.That(_session.IsLoggedOn, Is.False);
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(target));
+        Assert.That(_session.NextSenderMsgSeqNum, Is.GreaterThan(1UL));
+    }
+
+    // The Logon is numbered 10, so the store would have to expect 11. A store with a narrower number type fails like this.
+    [Test]
+    public void ResetLogon_WithANumberTheStoreCannotHold_IsNotAnswered()
+    {
+        using RejectingStore store = new() { RejectSends = false, HighestTarget = 10 };
+        using var session = new QuickFix.Session(false, _application, new SingleStoreFactory(store),
+            new QuickFix.SessionID("FIX.4.2", "SENDER", "NARROW"), new QuickFix.DataDictionaryProvider(),
+            new QuickFix.SessionSchedule(_config), 0, new LogFactoryAdapter(new NullLogFactory()),
+            new QuickFix.DefaultMessageFactory(), "blah");
+        session.SetResponder(_responder);
+        session.CheckLatency = false;
+        var logon = ResetLogon(true);
+        logon.Header.SetField(new TargetCompID("SENDER"));
+        logon.Header.SetField(new SenderCompID("NARROW"));
+        logon.Header.SetField(new MsgSeqNum(10));
+        logon.Header.SetField(new SendingTime(DateTime.UtcNow));
+        logon.SetField(new HeartBtInt(1));
+
+        Assert.DoesNotThrow(() => session.Next(logon.ConstructString()));
+
+        Assert.That(_responder.MsgLookup.ContainsKey(MsgType.LOGON), Is.False);
+        Assert.That(DISCONNECTED());
+        Assert.That(session.IsLoggedOn, Is.False);
+    }
+
+    [TestCase(1UL)]
+    [TestCase(4UL)]
+    public void ResetLogon_DropsMessagesQueuedInTheOldSequence(SeqNumType logonNumber)
+    {
+        Logon();
+        SendNOSMessage(5);
+        Assert.That(SENT_RESEND_REQUEST());
+        _responder.MsgLookup.Remove(MsgType.RESEND_REQUEST);
+
+        SendLogon(ResetLogon(true), logonNumber);
+        for (SeqNumType n = logonNumber + 1; n <= 4; n++)
+            SendNOSMessage(n);
+
+        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(5));
+        Assert.That(_application.FromAppCount, Is.EqualTo(4 - (int)logonNumber));
+
+        // A gap in the new sequence is asked for, although the old one was never filled.
+        SendNOSMessage(7);
+        Assert.That(SENT_RESEND_REQUEST());
+        Assert.That(DISCONNECTED(), Is.False);
     }
 
     [Test]

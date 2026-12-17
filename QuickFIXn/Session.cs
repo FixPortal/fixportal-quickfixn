@@ -726,6 +726,21 @@ public class Session : IDisposable
         }
     }
 
+    // FP Enhancement: 2026-12-17 — see Discard.
+    private void TapInboundDiscarded(string rawFrame)
+    {
+        if (_wireTap is null)
+            return;
+        try
+        {
+            _wireTap.OnInboundDiscarded(SessionID, rawFrame);
+        }
+        catch (Exception e)
+        {
+            Log.Log(LogLevel.Warning, "FIX wire-tap OnInboundDiscarded threw and was suppressed: {Error}", e.Message);
+        }
+    }
+
     private void TapInboundQueued(SeqNumType seqNum)
     {
         if (_wireTap is null)
@@ -805,11 +820,39 @@ public class Session : IDisposable
         }
     }
 
+    // FP Enhancement: 2026-12-17 — a message read before its connection was dropped must not reach the one that replaced
+    // it: its number belongs to the old connection. It is recorded, because the peer may never send it again.
+    /// <summary>
+    /// Record a message read from a connection this session no longer uses, without processing it
+    /// </summary>
+    /// <param name="msgStr"></param>
+    internal void Discard(string msgStr)
+    {
+        TapInboundDiscarded(msgStr);
+        LogIncoming(msgStr);
+        Log.Log(LogLevel.Warning, "Discarding a message left from a dropped connection");
+    }
+
     /// <summary>
     /// Process a message (in string form) from the counterparty
     /// </summary>
     /// <param name="msgStr"></param>
     private void NextMessage(string msgStr)
+    {
+        LogIncoming(msgStr);
+
+        MessageBuilder msgBuilder = new MessageBuilder(
+                msgStr,
+                SenderDefaultApplVerID,
+                ValidateLengthAndChecksum,
+                SessionDataDictionary,
+                ApplicationDataDictionary,
+                _msgFactory);
+
+        Next(msgBuilder);
+    }
+
+    private void LogIncoming(string msgStr)
     {
         try
         {
@@ -832,16 +875,6 @@ public class Session : IDisposable
             Log.Log(LogLevel.Warning, ex, "Failed to format/redact incoming message ({Length} bytes) — frame omitted to avoid leaking unredacted content.",
                 msgStr.Length);
         }
-
-        MessageBuilder msgBuilder = new MessageBuilder(
-                msgStr,
-                SenderDefaultApplVerID,
-                ValidateLengthAndChecksum,
-                SessionDataDictionary,
-                ApplicationDataDictionary,
-                _msgFactory);
-
-        Next(msgBuilder);
     }
 
     /// <summary>
@@ -1018,12 +1051,22 @@ public class Session : IDisposable
         // below what we expect: the peer has then started over again, so it is a new request.
         bool peerRequestsReset = _state.ReceivedReset
             && (!_state.SentReset || IsTargetTooLow(logon.Header.GetULong(Fields.Tags.MsgSeqNum)));
-        bool resetOnLogon = IsAcceptor && ResetOnLogon;
+        bool resets = peerRequestsReset || (IsAcceptor && ResetOnLogon);
+
+        // FP Enhancement: 2026-12-17 — such a Logon is not checked against the old sequence, so refuse here a number that
+        // no sequence can start from: there is no message 0, and nothing can follow the highest number.
+        if (resets && logon.Header.GetULong(Fields.Tags.MsgSeqNum) is 0 or SeqNumType.MaxValue)
+        {
+            string err = "A Logon that resets the sequence cannot have MsgSeqNum " + logon.Header.GetULong(Fields.Tags.MsgSeqNum);
+            GenerateLogout(err);
+            Disconnect(err);
+            return;
+        }
 
         // FP Enhancement: 2026-12-16 — check the Logon (including the application's authentication in FromAdmin) before
         // resetting anything, so a refused Logon cannot wipe the session. A Logon that resets is numbered afresh, so it
         // is not checked against the old sequence.
-        if (!Verify(logon, false, !(peerRequestsReset || resetOnLogon)))
+        if (!Verify(logon, false, !resets))
             return;
 
         if (!IsGoodTime(logon))
@@ -1036,22 +1079,28 @@ public class Session : IDisposable
         if (_state.ReceivedReset)
             Log.Log(LogLevel.Information, "Sequence numbers reset due to ResetSeqNumFlag=Y");
 
-        if (peerRequestsReset)
+        SeqNumType msgSeqNum = logon.Header.GetULong(Fields.Tags.MsgSeqNum);
+        if (resets)
         {
-            _state.Reset("Reset requested by counterparty");
-            _state.SentReset = false;
-            _resentTracker.Clear();
-            // FP Enhancement: 2026-08-10 — drop resend history before the peer reuses sequence numbers.
-            ClearResentOutboundHistory();
+            // FP Enhancement: 2026-12-17 — all of it before the reply, so a store that fails cannot leave the peer logged
+            // on to a sequence we do not have.
+            try
+            {
+                ResetStateAndResendHistories(peerRequestsReset ? "Reset requested by counterparty" : "ResetOnLogon");
+                // FP Enhancement: 2026-12-16 — the new sequence starts at this Logon, whatever its number; nothing before it is missing.
+                if (peerRequestsReset)
+                    _state.NextTargetMsgSeqNum = msgSeqNum + 1;
+            }
+            catch (Exception e)
+            {
+                Log.Log(LogLevel.Error, e, "Could not reset the sequence for a Logon: {Message}", e.Message);
+                Disconnect("Could not reset the sequence for a Logon: " + e.Message);
+                return;
+            }
         }
 
-        if (resetOnLogon)
-        {
-            _state.Reset("ResetOnLogon");
-            _resentTracker.Clear();
-            // FP Enhancement: 2026-08-10 — drop resend history before acceptor logon reset reuses sequence numbers.
-            ClearResentOutboundHistory();
-        }
+        if (peerRequestsReset)
+            _state.SentReset = false;
 
         _state.ReceivedLogon = true;
         Log.Log(LogLevel.Information, "Received logon");
@@ -1067,19 +1116,12 @@ public class Session : IDisposable
         _state.SentReset = false;
         _state.ReceivedReset = false;
 
-        SeqNumType msgSeqNum = logon.Header.GetULong(Fields.Tags.MsgSeqNum);
-        if (peerRequestsReset)
+        if (!peerRequestsReset)
         {
-            // FP Enhancement: 2026-12-16 — the new sequence starts at this Logon, whatever its number; nothing before it is missing.
-            _state.NextTargetMsgSeqNum = msgSeqNum + 1;
-        }
-        else if (IsTargetTooHigh(msgSeqNum))
-        {
-            DoTargetTooHigh(logon, msgSeqNum);
-        }
-        else
-        {
-            _state.IncrNextTargetMsgSeqNum();
+            if (IsTargetTooHigh(msgSeqNum))
+                DoTargetTooHigh(logon, msgSeqNum);
+            else
+                _state.IncrNextTargetMsgSeqNum();
         }
 
         if (IsLoggedOn)
@@ -2090,12 +2132,13 @@ public class Session : IDisposable
     // sequence numbers to 1; the resend histories are keyed by seqnum, so any reset path that
     // does not clear them lets stale entries misclassify a later Reject as referencing a resent
     // message. Use this helper on every reset path that does not already clear both histories
-    // (Disconnect and the counterparty-reset paths do).
+    // (Disconnect does).
     private void ResetStateAndResendHistories(string loggedReason)
     {
         ClearResentOutboundHistory();
         _resentTracker.Clear();
         _state.Reset(loggedReason);
+        TapInboundQueueCleared();
     }
 
     // FP Enhancement: 2026-05-24 — emit XML + JSON renderings of tracked messages via Log.OnIncomingAndOutgoing. Tracked messages are those whose rendered string is present in SessionID.SessionLogIdentifiers (populated by application code).
@@ -2313,7 +2356,7 @@ public class Session : IDisposable
                         message.GetField(resetSeqNumFlag);
                     if (resetSeqNumFlag.Value)
                     {
-                        _state.Reset("ResetSeqNumFlag");
+                        ResetStateAndResendHistories("ResetSeqNumFlag");
                         message.Header.SetField(new Fields.MsgSeqNum(_state.NextSenderMsgSeqNum));
                     }
                     _state.SentReset = resetSeqNumFlag.Value;

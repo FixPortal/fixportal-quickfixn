@@ -245,13 +245,10 @@ public class SocketInitiatorThread : IResponder
     {
         while (_parser.ReadFixMessage(out var msg))
         {
-            // FP Enhancement: 2026-12-17 — as in SocketReader.OnMessageFound.
-            if (!Session.IsConnectedTo(this))
-            {
-                Session.Log.Log(LogLevel.Warning, "Discarding a message left from a dropped connection");
-                continue;
-            }
-            Session.Next(msg);
+            if (Session.IsConnectedTo(this))
+                Session.Next(msg);
+            else
+                Session.Discard(msg);
         }
     }
 

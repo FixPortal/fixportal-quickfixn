@@ -448,6 +448,9 @@ public class SessionState : IDisposable
         lock (_sync)
         {
             _resets++;
+            // FP Enhancement: 2026-12-17 — queued messages and an open resend request belong to the sequence that ends here.
+            ClearQueue();
+            ResetResendRange();
             MessageStore.Reset();
             Log.Log(LogLevel.Information, "Session reset: {Reason}", reason);
         }
