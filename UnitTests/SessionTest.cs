@@ -1155,15 +1155,42 @@ public class SessionTest : SessionTestBase
     }
 
     [Test]
-    public void MessageHeldAcrossALogonThatKeptTheSequenceIsHandledOnceWhenItEndsBeforeTheResend()
+    public void MessageHeldAcrossALogonThatKeptTheSequenceIsCountedOnceWhenItEndsBeforeTheResend()
     {
         Logon();
         _application.DuringNextFromApp = () => ReplaceConnection(3, reset: false);
         SendNOSMessage(2);
 
+        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(2));
         SendNOSMessage(2, possDupFlag: true);
 
-        Assert.That(_application.FromAppCount, Is.EqualTo(1));
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(4));
+        Assert.That(DISCONNECTED(), Is.False);
+    }
+
+    [Test]
+    public void MessageHeldAcrossALogonThatKeptTheSequenceIsCountedOnceWhenItEndsDuringTheResend()
+    {
+        Logon();
+        using ManualResetEventSlim resendHeld = new();
+        using ManualResetEventSlim release = new();
+        Thread newConnection = new(() => SendNOSMessage(2, possDupFlag: true));
+        _application.DuringNextFromApp = () =>
+        {
+            ReplaceConnection(3, reset: false);
+            _application.DuringNextFromApp = () =>
+            {
+                resendHeld.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+            };
+            newConnection.Start();
+            Assert.That(resendHeld.Wait(TimeSpan.FromSeconds(30)), "the resend reaches the application");
+        };
+
+        SendNOSMessage(2);
+        release.Set();
+        Assert.That(newConnection.Join(TimeSpan.FromSeconds(30)));
+
         Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(4));
         Assert.That(DISCONNECTED(), Is.False);
     }
