@@ -26,6 +26,8 @@ public class Session : IDisposable
 
     private readonly object _sync = new();
     private IResponder? _responder;
+    // FP Enhancement: 2026-12-17 — counts the connections this session has had, so a message can tell that its own was replaced.
+    private long _connections;
     private readonly SessionSchedule _schedule;
     private readonly SessionState _state;
     private readonly IMessageFactory _msgFactory;
@@ -1363,6 +1365,7 @@ public class Session : IDisposable
     public bool Verify(Message msg, bool checkTooHigh = true, bool checkTooLow = true)
     {
         string msgType;
+        var arrival = CurrentIncarnation();
 
         try
         {
@@ -1475,6 +1478,42 @@ public class Session : IDisposable
         _state.LastReceivedTimeDT = DateTime.UtcNow;
         _state.TestRequestCounter = 0;
 
+        // FP Enhancement: 2026-12-17 — the application may hold a message while another thread drops this connection and
+        // the peer logs on over a new one, or while the sequence is reset. The message's number then no longer belongs to
+        // the sequence in use: it must not be counted, and no reject may name it.
+        try
+        {
+            PassToApplication(msg, msgType);
+        }
+        catch (Exception e) when (arrival != CurrentIncarnation())
+        {
+            Log.Log(LogLevel.Warning, e, "Not rejecting a message whose connection was replaced or whose sequence was reset: {Message}",
+                e.Message);
+            return false;
+        }
+
+        if (arrival == CurrentIncarnation())
+            return true;
+
+        Log.Log(LogLevel.Warning, "Not counting a message whose connection was replaced or whose sequence was reset while it was handled");
+        return false;
+    }
+
+    private (long Connections, long Resets) CurrentIncarnation()
+    {
+        lock (_sync)
+            return (_connections, _state.Resets);
+    }
+
+    /// <summary>True while <paramref name="responder"/> is the connection this session uses.</summary>
+    internal bool IsConnectedTo(IResponder responder)
+    {
+        lock (_sync)
+            return ReferenceEquals(_responder, responder);
+    }
+
+    private void PassToApplication(Message msg, string msgType)
+    {
         if (Message.IsAdminMsgType(msgType))
         {
             Application.FromAdmin(msg, SessionID);
@@ -1488,8 +1527,6 @@ public class Session : IDisposable
         }
         else
             Application.FromApp(msg, SessionID);
-
-        return true;
     }
 
     public void SetResponder(IResponder responder)
@@ -1500,6 +1537,7 @@ public class Session : IDisposable
         lock (_sync)
         {
             _responder = responder;
+            _connections++;
             // FP Enhancement: 2026-08-16 — clear the previous incarnation's disconnect
             // reason on every fresh connection. SetResponder is the entry point both the
             // acceptor (SocketReader.OnMessageFound) and the initiator

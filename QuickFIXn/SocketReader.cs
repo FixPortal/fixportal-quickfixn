@@ -164,6 +164,13 @@ public class SocketReader : IDisposable
                     _qfSession.SessionID, GetHashCode(), _qfSession.SessionID, _tcpClient.Client.RemoteEndPoint);
                 _qfSession.SetResponder(_responder);
             }
+            else if (!_qfSession.IsConnectedTo(_responder))
+            {
+                // FP Enhancement: 2026-12-17 — a message read before this connection was dropped must not reach the one
+                // that replaced it: its number belongs to the old connection.
+                _qfSession.Log.Log(LogLevel.Warning, "Discarding a message left from a dropped connection");
+                return;
+            }
 
             try
             {
