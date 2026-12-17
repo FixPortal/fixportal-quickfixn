@@ -171,11 +171,6 @@ public class SocketReader : IDisposable
                     _qfSession.SessionID, GetHashCode(), _qfSession.SessionID, _tcpClient.Client.RemoteEndPoint);
                 _qfSession.SetResponder(_responder);
             }
-            else if (!_qfSession.IsConnectedTo(_responder))
-            {
-                _qfSession.Discard(msg);
-                return;
-            }
 
             try
             {
@@ -191,7 +186,7 @@ public class SocketReader : IDisposable
                 }
                 _qfSession.Log.Log(LogLevel.Information, LogEventIds.IncomingMessage,
                     "Incoming {MsgType} on {SessionId}", msgType, _qfSession.SessionID);
-                _qfSession.Next(msg);
+                _qfSession.NextFrom(_responder, msg);
             }
             catch (Exception e)
             {
@@ -237,7 +232,27 @@ public class SocketReader : IDisposable
     }
 
     /// <summary>Let another connection work for the session. Call when this reader's thread has finished with it.</summary>
-    internal void Detach() => _qfSession?.DetachReader(_responder);
+    internal void Detach()
+    {
+        if (_qfSession is null)
+            return;
+
+        try
+        {
+            // The thread can be stopped while its connection is still the session's. Left there, the session would refuse
+            // every later connection.
+            if (_qfSession.IsConnectedTo(_responder))
+                _qfSession.Disconnect("Connection closed");
+        }
+        catch (Exception e)
+        {
+            _qfSession.Log.Log(LogLevel.Error, e, "Error while closing the connection: {Message}", e.Message);
+        }
+        finally
+        {
+            _qfSession.DetachReader(_responder);
+        }
+    }
 
     protected void HandleBadMessage(string msg, Exception e)
     {

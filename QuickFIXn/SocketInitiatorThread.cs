@@ -245,10 +245,7 @@ public class SocketInitiatorThread : IResponder
     {
         while (_parser.ReadFixMessage(out var msg))
         {
-            if (Session.IsConnectedTo(this))
-                Session.Next(msg);
-            else
-                Session.Discard(msg);
+            Session.NextFrom(this, msg);
         }
     }
 
