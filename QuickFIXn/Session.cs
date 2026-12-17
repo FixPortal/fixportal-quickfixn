@@ -26,8 +26,13 @@ public class Session : IDisposable
 
     private readonly object _sync = new();
     private IResponder? _responder;
-    // FP Enhancement: 2026-12-17 — counts the connections this session has had, so a message can tell that its own was replaced.
-    private long _connections;
+    // FP Enhancement: 2026-12-17 — the connection whose thread works for this session. It keeps the place until that thread
+    // has finished, which can be long after the connection was dropped.
+    private readonly object _readerSync = new();
+    private IResponder? _reader;
+    // FP Enhancement: 2026-12-17 — the sequence (SessionState.Resets) that the message being handled belongs to; null
+    // between messages. One field is enough, because a session has one reader.
+    private long? _arrivalSequence;
     private readonly SessionSchedule _schedule;
     private readonly SessionState _state;
     private readonly IMessageFactory _msgFactory;
@@ -701,6 +706,19 @@ public class Session : IDisposable
     /// <param name="msgStr"></param>
     public void Next(string msgStr)
     {
+        _arrivalSequence = _state.Resets;
+        try
+        {
+            NextArrival(msgStr);
+        }
+        finally
+        {
+            _arrivalSequence = null;
+        }
+    }
+
+    private void NextArrival(string msgStr)
+    {
         // FP Enhancement: capture the verbatim inbound frame once per wire arrival, before parsing
         // and before any field redaction (queued-message replay re-enters via NextMessage, not
         // here, so this fires exactly once per arrival). See IFixWireTap.
@@ -890,8 +908,11 @@ public class Session : IDisposable
         }
 
         if (IsNewSession)
+        {
             // FP Enhancement: 2026-08-23 — adversarial finding R5; see Next().
             ResetStateAndResendHistories("New session (detected in Next(Message))");
+            StartSequenceAtThisMessage();
+        }
 
         Message? message = null; // declared outside of try-block so that catch-blocks can use it
 
@@ -944,7 +965,7 @@ public class Session : IDisposable
             {
                 if (!Verify(message))
                     return;
-                _state.IncrNextTargetMsgSeqNum();
+                IfSequenceIsCurrent(_state.IncrNextTargetMsgSeqNum);
             }
 
             // FP Enhancement: 2026-05-24 — emit incoming-message XML/JSON via Log.OnIncomingAndOutgoing when the SessionID has a tracked LogId (see LogExtended below).
@@ -970,15 +991,18 @@ public class Session : IDisposable
             if (e.InnerException is not null)
                 Log.Log(LogLevel.Error, "{Message}", e.InnerException.Message);
 
-            if (!_state.ReceivedLogon)
+            IfSequenceIsCurrent(() =>
             {
-                Disconnect("Logon message has invalid tag format/value: " + e.Message);
-            }
-            else
-            {
-                // FP Enhancement: 2026-06-08 — pass the offending field value (e.Value, e.g. from IncorrectTagValue) into the reject so it lands in the structured reject-log line.
-                GenerateReject(msgBuilder, e.sessionRejectReason, e.Field, e.Value);
-            }
+                if (!_state.ReceivedLogon)
+                {
+                    Disconnect("Logon message has invalid tag format/value: " + e.Message);
+                }
+                else
+                {
+                    // FP Enhancement: 2026-06-08 — pass the offending field value (e.Value, e.g. from IncorrectTagValue) into the reject so it lands in the structured reject-log line.
+                    GenerateReject(msgBuilder, e.sessionRejectReason, e.Field, e.Value);
+                }
+            });
         }
         catch (UnsupportedVersion uvx)
         {
@@ -989,8 +1013,11 @@ public class Session : IDisposable
             else
             {
                 Log.Log(LogLevel.Error, uvx, "{Message}", uvx.ToString());
-                GenerateLogout(uvx.Message);
-                _state.IncrNextTargetMsgSeqNum();
+                IfSequenceIsCurrent(() =>
+                {
+                    GenerateLogout(uvx.Message);
+                    _state.IncrNextTargetMsgSeqNum();
+                });
             }
         }
         catch (MessageFactoryNotFound mfnf)
@@ -1004,21 +1031,24 @@ public class Session : IDisposable
                 // We shouldn't send that question to the counterparty, but local devs should see it
                 Log.Log(LogLevel.Error, mfnf,
                     "{Message} (Did you forget a message package dependency?)", mfnf.ToString());
-                GenerateLogout(mfnf.Message);
-                _state.IncrNextTargetMsgSeqNum();
+                IfSequenceIsCurrent(() =>
+                {
+                    GenerateLogout(mfnf.Message);
+                    _state.IncrNextTargetMsgSeqNum();
+                });
             }
         }
         catch (UnsupportedMessageType e)
         {
             Log.Log(LogLevel.Error, e, "Unsupported message type: {Message}", e.Message);
-            GenerateBusinessMessageReject(message!, Fields.BusinessRejectReason.UNKNOWN_MESSAGE_TYPE, 0);
+            IfSequenceIsCurrent(() => GenerateBusinessMessageReject(message!, Fields.BusinessRejectReason.UNKNOWN_MESSAGE_TYPE, 0));
         }
         catch (FieldNotFoundException e)
         {
             Log.Log(LogLevel.Warning, e, "Rejecting invalid message, field not found: {Message}", e.Message);
             if (string.CompareOrdinal(SessionID.BeginString, FixValues.BeginString.FIX42) >= 0 && message!.IsApp())
             {
-                GenerateBusinessMessageReject(message, Fields.BusinessRejectReason.CONDITIONALLY_REQUIRED_FIELD_MISSING, e.Field);
+                IfSequenceIsCurrent(() => GenerateBusinessMessageReject(message, Fields.BusinessRejectReason.CONDITIONALLY_REQUIRED_FIELD_MISSING, e.Field));
             }
             else
             {
@@ -1028,13 +1058,16 @@ public class Session : IDisposable
                     Disconnect("Required field missing from logon");
                 }
                 else
-                    GenerateReject(msgBuilder, new QuickFix.FixValues.SessionRejectReason(SessionRejectReason.REQUIRED_TAG_MISSING, "Required Tag Missing"), e.Field);
+                    IfSequenceIsCurrent(() => GenerateReject(msgBuilder, new QuickFix.FixValues.SessionRejectReason(SessionRejectReason.REQUIRED_TAG_MISSING, "Required Tag Missing"), e.Field));
             }
         }
         catch (RejectLogon e)
         {
-            GenerateLogout(e.Message);
-            Disconnect(e.ToString());
+            IfSequenceIsCurrent(() =>
+            {
+                GenerateLogout(e.Message);
+                Disconnect(e.ToString());
+            });
         }
 
         Next();
@@ -1058,8 +1091,11 @@ public class Session : IDisposable
         if (resets && logon.Header.GetULong(Fields.Tags.MsgSeqNum) is 0 or SeqNumType.MaxValue)
         {
             string err = "A Logon that resets the sequence cannot have MsgSeqNum " + logon.Header.GetULong(Fields.Tags.MsgSeqNum);
-            GenerateLogout(err);
-            Disconnect(err);
+            IfSequenceIsCurrent(() =>
+            {
+                GenerateLogout(err);
+                Disconnect(err);
+            });
             return;
         }
 
@@ -1075,6 +1111,21 @@ public class Session : IDisposable
             Disconnect("bad sending time");
             return;
         }
+
+        bool accepted;
+        lock (_sync)
+            accepted = AcceptLogon(logon, peerRequestsReset, resets);
+
+        if (accepted && IsLoggedOn)
+            Application.OnLogon(SessionID);
+    }
+
+    // FP Enhancement: 2026-12-17 — under the session lock, so the reset, the reply and the count are one step for other threads.
+    private bool AcceptLogon(Message logon, bool peerRequestsReset, bool resets)
+    {
+        // The application may have held the Logon while its connection was dropped. Nobody is there to be logged on.
+        if (_responder is null || !IsSequenceCurrent())
+            return false;
 
         if (_state.ReceivedReset)
             Log.Log(LogLevel.Information, "Sequence numbers reset due to ResetSeqNumFlag=Y");
@@ -1095,7 +1146,7 @@ public class Session : IDisposable
             {
                 Log.Log(LogLevel.Error, e, "Could not reset the sequence for a Logon: {Message}", e.Message);
                 Disconnect("Could not reset the sequence for a Logon: " + e.Message);
-                return;
+                return false;
             }
         }
 
@@ -1133,8 +1184,8 @@ public class Session : IDisposable
                 _state.IncrNextTargetMsgSeqNum();
         }
 
-        if (IsLoggedOn)
-            Application.OnLogon(SessionID);
+        StartSequenceAtThisMessage();
+        return true;
     }
 
     protected void NextTestRequest(Message testRequest)
@@ -1142,7 +1193,7 @@ public class Session : IDisposable
         if (!Verify(testRequest))
             return;
         GenerateHeartbeat(testRequest);
-        _state.IncrNextTargetMsgSeqNum();
+        IfSequenceIsCurrent(_state.IncrNextTargetMsgSeqNum);
     }
 
     protected void NextResendRequest(Message resendReq)
@@ -1169,12 +1220,8 @@ public class Session : IDisposable
                     SeqNumType next = _state.NextSenderMsgSeqNum;
                     if (endSeqNo > next)
                         endSeqNo = next;
-                    GenerateSequenceReset(resendReq, begSeqNo, endSeqNo);
-                    msgSeqNum = resendReq.Header.GetULong(Tags.MsgSeqNum);
-                    if (!IsTargetTooHigh(msgSeqNum) && !IsTargetTooLow(msgSeqNum))
-                    {
-                        _state.IncrNextTargetMsgSeqNum();
-                    }
+                    IfSequenceIsCurrent(() => GenerateSequenceReset(resendReq, begSeqNo, endSeqNo));
+                    CountResendRequest(resendReq);
                     return;
                 }
 
@@ -1182,6 +1229,7 @@ public class Session : IDisposable
                 _state.Get(begSeqNo, endSeqNo, messages);
                 SeqNumType current = begSeqNo;
                 SeqNumType begin = 0;
+                bool stopped = false;
                 foreach (string msgStr in messages)
                 {
                     Message msg = new Message();
@@ -1209,13 +1257,15 @@ public class Session : IDisposable
                             continue;
                         }
 
-                        if (begin != 0)
-                        {
-                            GenerateSequenceReset(resendReq, begin, msgSeqNum);
-                        }
                         // FP Enhancement: 2026-08-10 — retain the session lock across successful replay send and history recording so a lifecycle clear cannot be followed by a stale record.
+                        // FP Enhancement: 2026-12-17 — stop once the connection that asked is dropped or the sequence is reset.
                         lock (_sync)
                         {
+                            stopped = _responder is null || !IsSequenceCurrent();
+                            if (stopped)
+                                break;
+                            if (begin != 0)
+                                GenerateSequenceReset(resendReq, begin, msgSeqNum);
                             if (Send(msg.ConstructString()))
                                 RecordResentOutbound(msgSeqNum);
                         }
@@ -1237,22 +1287,27 @@ public class Session : IDisposable
                     begin = current;
                 }
 
-                if (endSeqNo > begin)
+                if (endSeqNo > begin && !stopped)
                 {
-                    GenerateSequenceReset(resendReq, begin, endSeqNo);
+                    IfSequenceIsCurrent(() => GenerateSequenceReset(resendReq, begin, endSeqNo));
                 }
             }
-            msgSeqNum = resendReq.Header.GetULong(Tags.MsgSeqNum);
-            if (!IsTargetTooHigh(msgSeqNum) && !IsTargetTooLow(msgSeqNum))
-            {
-                _state.IncrNextTargetMsgSeqNum();
-            }
-
+            CountResendRequest(resendReq);
         }
         catch (Exception e)
         {
             Log.Log(LogLevel.Error, e, "ERROR during resend request {Message}", e.Message);
         }
+    }
+
+    private void CountResendRequest(Message resendReq)
+    {
+        SeqNumType msgSeqNum = resendReq.Header.GetULong(Tags.MsgSeqNum);
+        IfSequenceIsCurrent(() =>
+        {
+            if (!IsTargetTooHigh(msgSeqNum) && !IsTargetTooLow(msgSeqNum))
+                _state.IncrNextTargetMsgSeqNum();
+        });
     }
 
     private bool ResendApproved(Message msg, SessionID sessionId)
@@ -1274,6 +1329,11 @@ public class Session : IDisposable
         if (!Verify(logout, false, false))
             return;
 
+        IfSequenceIsCurrent(() => AcceptLogout(logout));
+    }
+
+    private void AcceptLogout(Message logout)
+    {
         string disconnectReason;
 
         if (_state.SentLogout)
@@ -1314,7 +1374,7 @@ public class Session : IDisposable
     {
         if (!Verify(heartbeat))
             return;
-        _state.IncrNextTargetMsgSeqNum();
+        IfSequenceIsCurrent(_state.IncrNextTargetMsgSeqNum);
     }
 
     // using this variable is hacky, but I didn't come up with a better solution
@@ -1349,10 +1409,11 @@ public class Session : IDisposable
             return;
         }
 
-        if (newSeqNo > _state.NextTargetMsgSeqNum)
+        IfSequenceIsCurrent(() =>
         {
-            _state.NextTargetMsgSeqNum = newSeqNo;
-        }
+            if (newSeqNo > _state.NextTargetMsgSeqNum)
+                _state.NextTargetMsgSeqNum = newSeqNo;
+        });
     }
 
     private void HandleCmeEnhancedResendGapFill(Message seqReset)
@@ -1415,12 +1476,26 @@ public class Session : IDisposable
 
     public bool Verify(Message msg, bool checkTooHigh = true, bool checkTooLow = true)
     {
-        string msgType;
-        var arrival = CurrentIncarnation();
+        // FP Enhancement: 2026-12-17 — under the lock, so that another thread cannot reset the sequence between the check
+        // and what is done about it. The application is called without the lock.
+        lock (_sync)
+        {
+            if (!IsSequenceCurrent() || !VerifyHeader(msg, checkTooHigh, checkTooLow))
+                return false;
+        }
 
+        _state.LastReceivedTimeDT = DateTime.UtcNow;
+        _state.TestRequestCounter = 0;
+
+        PassToApplication(msg, msg.Header.GetString(Fields.Tags.MsgType));
+        return IsSequenceCurrent();
+    }
+
+    private bool VerifyHeader(Message msg, bool checkTooHigh, bool checkTooLow)
+    {
         try
         {
-            msgType = msg.Header.GetString(Fields.Tags.MsgType);
+            string msgType = msg.Header.GetString(Fields.Tags.MsgType);
             string senderCompId = msg.Header.GetString(Fields.Tags.SenderCompID);
             string targetCompId = msg.Header.GetString(Fields.Tags.TargetCompID);
 
@@ -1526,39 +1601,68 @@ public class Session : IDisposable
             return false;
         }
 
-        _state.LastReceivedTimeDT = DateTime.UtcNow;
-        _state.TestRequestCounter = 0;
+        return true;
+    }
 
-        // FP Enhancement: 2026-12-17 — the application may hold a message while another thread drops this connection and
-        // the peer logs on over a new one, or while the sequence is reset. The message's number then no longer belongs to
-        // the sequence in use: it must not be counted, and no reject may name it.
-        // After a Logon that kept the sequence, the peer resends it, and the resend is what counts.
-        try
-        {
-            PassToApplication(msg, msgType);
-        }
-        catch (Exception e)
-        {
-            // Not an exception filter: a filter runs while the application may still hold its own locks.
-            if (arrival == CurrentIncarnation())
-                throw;
-
-            Log.Log(LogLevel.Warning, e, "Not rejecting a message whose connection was replaced or whose sequence was reset: {Message}",
-                e.Message);
-            return false;
-        }
-
-        if (arrival == CurrentIncarnation())
+    // FP Enhancement: 2026-12-17 — another thread may reset the sequence while a message is read, tapped or held by the
+    // application. The message's number then no longer belongs to the sequence in use: it must not be counted, and no
+    // reject may name it.
+    private bool IsSequenceCurrent()
+    {
+        if (_arrivalSequence is null || _arrivalSequence == _state.Resets)
             return true;
 
-        Log.Log(LogLevel.Warning, "Not counting a message whose connection was replaced or whose sequence was reset while it was handled");
+        Log.Log(LogLevel.Warning, "Not processing or counting a message further: the sequence was reset after it arrived");
         return false;
     }
 
-    private (long Connections, long Resets) CurrentIncarnation()
+    private void IfSequenceIsCurrent(Action action)
     {
         lock (_sync)
-            return (_connections, _state.Resets);
+        {
+            if (IsSequenceCurrent())
+                action();
+        }
+    }
+
+    private void StartSequenceAtThisMessage()
+    {
+        if (_arrivalSequence is not null)
+            _arrivalSequence = _state.Resets;
+    }
+
+    /// <summary>
+    /// Take the place of this session's reader, waiting for the previous connection's thread to finish
+    /// </summary>
+    /// <returns>false if the previous connection's thread is still working when the wait ends</returns>
+    internal bool TryAttachReader(IResponder reader, TimeSpan wait)
+    {
+        long deadline = Environment.TickCount64 + (long)wait.TotalMilliseconds;
+        lock (_readerSync)
+        {
+            while (_reader is not null)
+            {
+                long left = deadline - Environment.TickCount64;
+                if (left <= 0)
+                    return false;
+                Monitor.Wait(_readerSync, TimeSpan.FromMilliseconds(left));
+            }
+
+            _reader = reader;
+            return true;
+        }
+    }
+
+    /// <summary>Give up the reader's place, once <paramref name="reader"/>'s thread will not touch the session again</summary>
+    internal void DetachReader(IResponder reader)
+    {
+        lock (_readerSync)
+        {
+            if (!ReferenceEquals(_reader, reader))
+                return;
+            _reader = null;
+            Monitor.PulseAll(_readerSync);
+        }
     }
 
     /// <summary>True while <paramref name="responder"/> is the connection this session uses.</summary>
@@ -1593,7 +1697,6 @@ public class Session : IDisposable
         lock (_sync)
         {
             _responder = responder;
-            _connections++;
             // FP Enhancement: 2026-08-16 — clear the previous incarnation's disconnect
             // reason on every fresh connection. SetResponder is the entry point both the
             // acceptor (SocketReader.OnMessageFound) and the initiator
@@ -1673,6 +1776,11 @@ public class Session : IDisposable
 
     protected void DoTargetTooHigh(Message msg, SeqNumType msgSeqNum)
     {
+        // FP Enhancement: 2026-12-17 — once the connection is dropped, no resend can be requested. The gap is found again on
+        // the next one, and must not look as if it had been requested.
+        if (_responder is null)
+            return;
+
         string beginString = msg.Header.GetString(Fields.Tags.BeginString);
 
         Log.Log(LogLevel.Warning, "MsgSeqNum too high, expecting {NextSeqNum} but received {MsgSeqNum}", _state.NextTargetMsgSeqNum, msgSeqNum);
@@ -2314,7 +2422,7 @@ public class Session : IDisposable
                 // §12.6: notify the adapter to discard the spilled slot for this seqNum — the
                 // LOGON/RESEND skip branch does not call NextMessage, so FromApp will never take it.
                 TapInboundReplayPrepare(num);
-                _state.IncrNextTargetMsgSeqNum();
+                IfSequenceIsCurrent(_state.IncrNextTargetMsgSeqNum);
             }
             else
             {
@@ -2323,6 +2431,12 @@ public class Session : IDisposable
                 // the correct id for this replayed frame without a second OnInbound call (no double
                 // capture row). Replaces the earlier A-F1 re-tap approach.
                 TapInboundReplayPrepare(num);
+                // FP Enhancement: 2026-12-17 — a queued message belongs to the session day that ended, not to the new one.
+                if (IsNewSession)
+                {
+                    ResetStateAndResendHistories("New session (detected in NextQueued())");
+                    return false;
+                }
                 var reconstructed = msg.ConstructString();
                 // Set the queued flag BEFORE NextMessage so the replayed message's own Verify sees it
                 // (the #309 too-low SequenceReset-GapFill "obey anyway" case at Verify).

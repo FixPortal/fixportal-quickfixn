@@ -1,0 +1,263 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using NUnit.Framework;
+using QuickFix;
+using QuickFix.Fields;
+using QuickFix.Logger;
+using QuickFix.Store;
+
+namespace UnitTests;
+
+/// <summary>
+/// A session has one reader at a time, and a message counts only in the sequence it arrived in.
+/// </summary>
+[TestFixture]
+public class OneReaderTest : SessionTestBase
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
+
+    private sealed class AgeingStore : IMessageStore
+    {
+        private readonly MemoryStore _inner = new();
+        private bool _isFromAnEarlierDay;
+
+        public void Age() => _isFromAnEarlierDay = true;
+        public DateTime? CreationTime => _isFromAnEarlierDay ? DateTime.UtcNow.AddDays(-2) : _inner.CreationTime;
+        public void Reset()
+        {
+            _isFromAnEarlierDay = false;
+            _inner.Reset();
+        }
+
+        public void Get(SeqNumType startSeqNum, SeqNumType endSeqNum, List<string> messages) => _inner.Get(startSeqNum, endSeqNum, messages);
+        public bool Set(SeqNumType msgSeqNum, string msg) => _inner.Set(msgSeqNum, msg);
+        public SeqNumType NextSenderMsgSeqNum { get => _inner.NextSenderMsgSeqNum; set => _inner.NextSenderMsgSeqNum = value; }
+        public SeqNumType NextTargetMsgSeqNum { get => _inner.NextTargetMsgSeqNum; set => _inner.NextTargetMsgSeqNum = value; }
+        public void IncrNextSenderMsgSeqNum() => _inner.IncrNextSenderMsgSeqNum();
+        public void IncrNextTargetMsgSeqNum() => _inner.IncrNextTargetMsgSeqNum();
+        public void Refresh() => _inner.Refresh();
+        public void Dispose() => _inner.Dispose();
+    }
+
+    private sealed class ReplayTap(Action beforeReplay) : IFixWireTap
+    {
+        public void OnInbound(SessionID sessionId, string rawFrame) { }
+        public void OnOutbound(SessionID sessionId, string rawFrame, bool transmitted) { }
+        public void OnInboundReplayPrepare(SessionID sessionId, SeqNumType seqNum) => beforeReplay();
+    }
+
+    private sealed class SingleStoreFactory(IMessageStore store) : IMessageStoreFactory
+    {
+        public IMessageStore Create(SessionID sessionId) => store;
+    }
+
+    /// <summary>Holds one callback until the test releases it.</summary>
+    private sealed class Gate : IDisposable
+    {
+        private readonly ManualResetEventSlim _entered = new();
+        private readonly ManualResetEventSlim _released = new();
+
+        public void Hold()
+        {
+            _entered.Set();
+            _released.Wait(Timeout);
+        }
+
+        public void WaitUntilHeld() => Assert.That(_entered.Wait(Timeout), "the handler is reached");
+        public void Release() => _released.Set();
+
+        public void Dispose()
+        {
+            _released.Set();
+            _entered.Dispose();
+        }
+    }
+
+    private sealed class Connection : IDisposable
+    {
+        private readonly TcpClient _client = new();
+        private readonly TcpClient _accepted;
+        private readonly ClientHandlerThread _handler;
+        private readonly ManualResetEventSlim _exited = new();
+
+        public Connection(params Message[] messages)
+        {
+            using TcpListener listener = new(IPAddress.Loopback, 0);
+            listener.Start();
+            _client.Connect((IPEndPoint)listener.LocalEndpoint);
+            _accepted = listener.AcceptTcpClient();
+            _handler = new ClientHandlerThread(_accepted, 1, new SocketSettings(), null,
+                new LogFactoryAdapter(new NullLogFactory()));
+            _handler.Exited += (_, _) => _exited.Set();
+            foreach (Message message in messages)
+                _client.GetStream().Write(Encoding.ASCII.GetBytes(message.ConstructString()));
+            _handler.Start();
+        }
+
+        public bool Ends() => _exited.Wait(Timeout);
+
+        public void Dispose()
+        {
+            _handler.Shutdown("test ends");
+            _handler.Join();
+            _handler.Dispose();
+            _accepted.Dispose();
+            _client.Dispose();
+        }
+    }
+
+    [SetUp]
+    public void Setup()
+    {
+        BaseSetup();
+        _session!.Disconnect("free the session for the reader");
+    }
+
+    [TearDown]
+    public void TearDown()
+    {
+        _session!.Dispose();
+        _session2!.Dispose();
+    }
+
+    private T Address<T>(T message, SeqNumType seqNum) where T : Message
+    {
+        message.Header.SetField(new TargetCompID(_sessionId.SenderCompID));
+        message.Header.SetField(new SenderCompID(_sessionId.TargetCompID));
+        message.Header.SetField(new MsgSeqNum(seqNum));
+        message.Header.SetField(new SendingTime(DateTime.UtcNow));
+        return message;
+    }
+
+    private QuickFix.FIX42.Logon CreateLogon(SeqNumType seqNum, bool reset = false)
+    {
+        QuickFix.FIX42.Logon logon = Address(new QuickFix.FIX42.Logon(), seqNum);
+        logon.SetField(new HeartBtInt(30));
+        if (reset)
+            logon.SetField(new ResetSeqNumFlag(true));
+        return logon;
+    }
+
+    private QuickFix.FIX42.NewOrderSingle CreateOrder(SeqNumType seqNum) =>
+        Address(new QuickFix.FIX42.NewOrderSingle(
+            new ClOrdID("1"), new HandlInst(HandlInst.MANUAL_ORDER), new Symbol("IBM"),
+            new Side(Side.BUY), new TransactTime(), new OrdType(OrdType.MARKET)), seqNum);
+
+    private void Receive(Message message) => _session!.Next(message.ConstructString());
+
+    private void LogOnDirectly()
+    {
+        _session!.SetResponder(_responder = new SessionTestSupport.MockResponder());
+        Receive(CreateLogon(1));
+    }
+
+    [TestCase(false, 4)]
+    [TestCase(true, 2)]
+    public void PeerLogsOnAgainOnlyAfterItsLastMessageIsHandled(bool reset, int expectedTarget)
+    {
+        using Gate gate = new();
+        using ManualResetEventSlim loggedOnAgain = new();
+        _application.DuringNextFromApp = gate.Hold;
+        using Connection first = new(CreateLogon(1), CreateOrder(2));
+        gate.WaitUntilHeld();
+        _application.LoggedOn = loggedOnAgain.Set;
+
+        _session!.Disconnect("dropped by the operator");
+        using Connection second = new(CreateLogon(reset ? 1UL : 3UL, reset));
+
+        Assert.That(loggedOnAgain.Wait(TimeSpan.FromSeconds(1)), Is.False, "while the order is being handled");
+        gate.Release();
+        Assert.That(loggedOnAgain.Wait(Timeout), "once the order has been handled");
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo((SeqNumType)expectedTarget));
+        Assert.That(_application.FromAppCount, Is.EqualTo(1));
+        Assert.That(_session.IsResendRequested, Is.False);
+    }
+
+    [Test]
+    public void PeerIsRefusedWhileAHandlerDoesNotReturn_AndCanTryAgain()
+    {
+        using Gate gate = new();
+        using ManualResetEventSlim loggedOnAgain = new();
+        _application.DuringNextFromApp = gate.Hold;
+        using Connection first = new(CreateLogon(1), CreateOrder(2));
+        gate.WaitUntilHeld();
+        _application.LoggedOn = loggedOnAgain.Set;
+        _session!.Disconnect("dropped by the operator");
+
+        using Connection refused = new(CreateLogon(3));
+        Assert.That(refused.Ends(), "the second connection is closed");
+        Assert.That(loggedOnAgain.IsSet, Is.False);
+
+        gate.Release();
+        Assert.That(first.Ends());
+        using Connection third = new(CreateLogon(3));
+        Assert.That(loggedOnAgain.Wait(Timeout), "the third connection logs on");
+    }
+
+    [Test]
+    public void LogonHandledAfterItsConnectionWasDroppedDoesNotLogOn()
+    {
+        bool loggedOn = false;
+        _application.LoggedOn = () => loggedOn = true;
+        _application.DuringNextFromAdmin = () => _session!.Disconnect("dropped by the operator");
+
+        LogOnDirectly();
+
+        Assert.That(loggedOn, Is.False);
+        Assert.That(_session!.ReceivedLogon, Is.False);
+    }
+
+    private static readonly Exception?[] HandlerResults =
+        [null, new UnsupportedMessageType(), new IncorrectTagValue(54), new FieldNotFoundException(61)];
+
+    [TestCaseSource(nameof(HandlerResults))]
+    public void MessageHeldAcrossAResetIsNeitherCountedNorRejected(Exception? result)
+    {
+        LogOnDirectly();
+        _application.DuringNextFromApp = () => _session!.Reset("reset by the operator");
+        _application.FromAppException = result;
+
+        Receive(CreateOrder(2));
+
+        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(1));
+        Assert.That(_session.NextSenderMsgSeqNum, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void ResendStopsWhenItsConnectionIsDropped()
+    {
+        _session!.PersistMessages = true;
+        LogOnDirectly();
+        for (int i = 0; i < 3; i++)
+            _session.Send(CreateOrder(1));
+        int sentBefore = _application.ToAppCount;
+        _application.DuringNextToApp = () => _session.Disconnect("dropped by the operator");
+
+        Receive(Address(new QuickFix.FIX42.ResendRequest(new BeginSeqNo(1), new EndSeqNo(0)), 2));
+
+        Assert.That(_application.ToAppCount - sentBefore, Is.EqualTo(1));
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(3), "the request itself was handled");
+    }
+
+    [Test]
+    public void QueuedMessageIsDroppedWhenANewSessionDayStarts()
+    {
+        _session!.Dispose();
+        AgeingStore store = new();
+        _session = new Session(false, _application, new SingleStoreFactory(store), _sessionId,
+            new DataDictionaryProvider(), new SessionSchedule(_config), 0,
+            new LogFactoryAdapter(new NullLogFactory()), new DefaultMessageFactory(), "blah",
+            new ReplayTap(store.Age)) { CheckLatency = false };
+        LogOnDirectly();
+        Receive(CreateOrder(3));
+        Receive(CreateOrder(2));
+
+        Assert.That(_application.FromAppCount, Is.EqualTo(1));
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(1));
+        Assert.That(_session.IsResendRequested, Is.False);
+    }
+}

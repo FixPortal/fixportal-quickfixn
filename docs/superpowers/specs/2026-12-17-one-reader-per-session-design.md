@@ -1,6 +1,6 @@
 # One reader per session
 
-Date: 2026-12-17. Status: approved by Chris on 2026-12-17, not built. Base: `fpsim` at `f4184e0b`, plus the fixes in `1.14.1-fixportal.17`.
+Date: 2026-12-17. Status: approved by Chris on 2026-12-17 and built for `1.14.1-fixportal.18`. Base: `fpsim` at `f4184e0b`, plus the fixes in `1.14.1-fixportal.17`.
 
 ## Problem
 
@@ -20,7 +20,7 @@ All five need two reader threads on one session, or a reset by another thread wh
 
 ## What already works
 
-An initiator does not normally have this problem. It can only reconnect a session listed as disconnected, and the reader thread adds the session to that list when it has finished (`SocketInitiatorThreadStart`, in its `finally` block). The exception is a stop and restart: `Stop` lists every session as disconnected and waits only two seconds for each thread.
+An initiator does not normally have this problem. It can only reconnect a session listed as disconnected, and the reader thread adds the session to that list when it has finished (`SocketInitiatorThreadStart`, in its `finally` block). A stop and restart makes new `Session` objects, so it is a different case; see "Not covered".
 
 An acceptor has no such rule. It refuses a second connection only while the session has a responder, and `Disconnect` clears the responder at once (`SocketReader.OnMessageFound`, `Session.Disconnect`).
 
@@ -31,7 +31,7 @@ An acceptor has no such rule. It refuses a second connection only while the sess
 A session records which connection is reading for it. The connection takes that place before its first message is processed, and gives it up when its reader thread has finished, not when the connection is dropped. A new connection cannot attach before then.
 
 - **Acceptor:** the new connection's own thread waits up to 5 seconds for the place. If it is still taken, the connection is refused and closed, and an error is logged that says the previous connection is still being processed. The peer can try again.
-- **Initiator:** the same rule applies in `SetResponder`, which closes the stop and restart exception.
+- **Initiator:** no change. Within one session it already cannot have two readers. The first version of this design said the rule would also close a stop and restart. That was wrong, because the restart makes a new session object.
 
 The wait is needed because an idle acceptor thread can take up to a second to notice that its connection was dropped.
 
@@ -42,8 +42,8 @@ The held message is then finished and counted before the peer can log on again. 
 Another thread can still reset the sequence while a message is in progress, through `Session.Reset` or a disconnect with `ResetOnDisconnect=Y`. This does not depend on how a session is configured: with all reset settings at N, only an explicit reset does it.
 
 - The session notes the reset count when the reader hands it a message, before the wire tap. With one reader, one field is enough.
-- A message whose count is out of date is not passed to the application, and is recorded as discarded.
-- The check and the count happen under the session lock. So do the check and the number used by a reject. The application is never called under that lock by this change.
+- A message whose count is out of date is not passed to the application. The wire tap and the message log already have it, and a warning is logged.
+- The check and the count happen under the session lock. So do the check and the number used by a reject. `FromAdmin`, `FromApp` and `OnLogon` are never called under that lock. The reply to a test request is still built outside it, because a message factory belongs to the application and may stall.
 - A reset that a Logon itself asks for moves the note forward, because that Logon starts the new sequence.
 
 ### 3. A resend stops when its connection is dropped
@@ -52,7 +52,7 @@ The resend loop checks before each message that its connection is still the sess
 
 ### What can be removed
 
-With one reader, the connection counter in `Verify` and the check before a late close are no longer needed. They should be removed in the same change, so that there is one rule and not two.
+With one reader, the connection counter in `Verify` is no longer needed, and is removed. The check before a late close stays for another reason: a connection that was already dropped must keep the reason it was dropped for.
 
 ## The cost
 
@@ -69,9 +69,9 @@ Keep two readers, and pass the connection and sequence with every message throug
 ## Not covered
 
 - Two processes that own the same session during a failover. The leader fencing in `fixportal-engine` has to handle that.
-- A session that is removed and created again with the same ID. That is a new session object.
+- A session that is removed and created again with the same ID, which includes stopping and starting an initiator. That is a new session object.
 - A peer that acknowledges our own mid-session reset without 141=Y.
-- A change of session day while a queued message is being processed. The fix is small: check for the new day before taking a message from the queue. It can go into the same change.
+- A change of session day in the moment between checking for it and processing a queued message.
 
 ## Tests
 
@@ -79,10 +79,10 @@ Each is written first and seen to fail, and uses signals instead of delays.
 
 1. Hold the application, drop the connection and log on again. The Logon is answered only after the handler returns. Run with numbers kept and with a reset, and check that the application gets the message once.
 2. The same with a handler that does not return. The new connection is refused after the wait, the error is logged, and a later attempt succeeds once the handler returns.
-3. Hold the wire tap, disconnect with `ResetOnDisconnect=Y`, and release it. The message is not passed to the application and is recorded as discarded.
-4. Reset the session while the application holds a message, and while it is about to refuse one. Nothing is counted and no reject is sent.
+3. Reset the sequence from inside the wire tap. The message is not passed to the application, not counted, and not queued.
+4. Reset the session while the application holds a message, whether it then accepts or refuses it. Nothing is counted and no reject is sent.
 5. Drop the connection during a resend. No further message is sent.
-6. Stop and restart an initiator while its handler is held. The new connection waits.
+6. Drop the connection while the application checks a Logon. The session does not log on.
 7. The full unit and acceptance suites, and the simulator's end-to-end tests. Some simulator tests from backend PR 590 log on again while a handler is held. They must be changed to expect the wait.
 
 ## Before QF takes it

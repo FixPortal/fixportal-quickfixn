@@ -1,9 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using NUnit.Framework;
@@ -1198,133 +1195,6 @@ public class SessionTest : SessionTestBase
         Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(9));
     }
 
-    // Drops the connection as an operator would, and logs the peer on again over a new one.
-    private void ReplaceConnection(SeqNumType logonSeqNum, bool reset)
-    {
-        _session!.Disconnect("dropped by the operator");
-        _session.SetResponder(_responder = new SessionTestSupport.MockResponder());
-        QuickFix.FIX42.Logon logon = new();
-        if (reset)
-            logon.SetField(new ResetSeqNumFlag(true));
-        SendLogon(logon, logonSeqNum);
-    }
-
-    [TestCase(false)]
-    [TestCase(true)]
-    public void MessageHeldAcrossAResetLogonIsNotCountedInTheNewSequence(bool refused)
-    {
-        Logon();
-        _application.DuringNextFromApp = () =>
-        {
-            ReplaceConnection(1, reset: true);
-            if (refused)
-                throw new QuickFix.UnsupportedMessageType();
-        };
-
-        SendNOSMessage(2);
-
-        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(2));
-        Assert.That(SENT_BUSINESS_REJECT(), Is.False);
-        SendNOSMessage(2);
-        Assert.That(_application.FromAppCount, Is.EqualTo(2));
-        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(3));
-        Assert.That(DISCONNECTED(), Is.False);
-    }
-
-    [Test]
-    public void MessageHeldAcrossALogonThatKeptTheSequenceIsCountedOnceWhenResent()
-    {
-        Logon();
-        _application.DuringNextFromApp = () =>
-        {
-            ReplaceConnection(3, reset: false);
-            Assert.That(SENT_RESEND_REQUEST());
-            SendNOSMessage(2, possDupFlag: true);
-        };
-
-        SendNOSMessage(2);
-
-        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(4));
-        SendNOSMessage(4);
-        Assert.That(DISCONNECTED(), Is.False);
-    }
-
-    [Test]
-    public void MessageHeldAcrossALogonThatKeptTheSequenceIsCountedOnceWhenItEndsBeforeTheResend()
-    {
-        Logon();
-        _application.DuringNextFromApp = () => ReplaceConnection(3, reset: false);
-        SendNOSMessage(2);
-
-        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(2));
-        SendNOSMessage(2, possDupFlag: true);
-
-        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(4));
-        Assert.That(DISCONNECTED(), Is.False);
-    }
-
-    [Test]
-    public void MessageHeldAcrossALogonThatKeptTheSequenceIsCountedOnceWhenItEndsDuringTheResend()
-    {
-        Logon();
-        using ManualResetEventSlim resendHeld = new();
-        using ManualResetEventSlim release = new();
-        Thread newConnection = new(() => SendNOSMessage(2, possDupFlag: true));
-        _application.DuringNextFromApp = () =>
-        {
-            ReplaceConnection(3, reset: false);
-            _application.DuringNextFromApp = () =>
-            {
-                resendHeld.Set();
-                release.Wait(TimeSpan.FromSeconds(30));
-            };
-            newConnection.Start();
-            Assert.That(resendHeld.Wait(TimeSpan.FromSeconds(30)), "the resend reaches the application");
-        };
-
-        SendNOSMessage(2);
-        release.Set();
-        Assert.That(newConnection.Join(TimeSpan.FromSeconds(30)));
-
-        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(4));
-        Assert.That(DISCONNECTED(), Is.False);
-    }
-
-    [Test]
-    public void ClosingAReplacedConnectionDoesNotDisconnectTheNewOne()
-    {
-        using TcpClient client = new();
-        using TcpClient accepted = Accept(client);
-        _session!.Disconnect("free the session for the reader");
-        using QuickFix.ClientHandlerThread connection = new(accepted, 1, new QuickFix.SocketSettings(), null,
-            new LogFactoryAdapter(new NullLogFactory()));
-        using ManualResetEventSlim exited = new();
-        using ManualResetEventSlim handled = new();
-        connection.Exited += (_, _) => exited.Set();
-        _application.DuringNextFromApp = handled.Set;
-        client.GetStream().Write(Encoding.ASCII.GetBytes(
-            CreateLogon().ConstructString() + CreateNOSMessage(2).ConstructString()));
-        connection.Start();
-        Assert.That(handled.Wait(TimeSpan.FromSeconds(30)), "the order arrives over the first connection");
-        Assert.That(() => _session.NextTargetMsgSeqNum, Is.EqualTo(3).After(30000, 5));
-
-        ReplaceConnection(1, reset: true);
-        client.Client.LingerState = new LingerOption(true, 0);
-        client.Close();
-
-        Assert.That(exited.Wait(TimeSpan.FromSeconds(30)), "the replaced connection's thread ends by itself");
-        Assert.That(DISCONNECTED(), Is.False);
-        Assert.That(_session.IsLoggedOn);
-    }
-
-    private static TcpClient Accept(TcpClient client)
-    {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        client.Connect((IPEndPoint)listener.LocalEndpoint);
-        return listener.AcceptTcpClient();
-    }
-
     private QuickFix.FIX42.Logon CreateLogon()
     {
         QuickFix.FIX42.Logon logon = new();
@@ -1337,17 +1207,6 @@ public class SessionTest : SessionTestBase
     }
 
     [Test]
-    public void MessageHeldAcrossAResetWithoutALogonIsNotCounted()
-    {
-        Logon();
-        _application.DuringNextFromApp = () => _session!.Reset("reset by the operator");
-
-        SendNOSMessage(2);
-
-        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(1));
-    }
-
-    [Test]
     public void MessageHeldAcrossADisconnectAloneIsStillCounted()
     {
         Logon();
@@ -1356,30 +1215,6 @@ public class SessionTest : SessionTestBase
         SendNOSMessage(2);
 
         Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(3));
-    }
-
-    [Test]
-    public void MessagesLeftFromAReplacedConnectionAreNotPassedToTheNewOne()
-    {
-        using TcpClient client = new();
-        using TcpClient accepted = Accept(client);
-        _session!.Disconnect("free the session for the reader");
-        using QuickFix.ClientHandlerThread connection = new(accepted, 1, new QuickFix.SocketSettings(), null,
-            new LogFactoryAdapter(new NullLogFactory()));
-        using ManualResetEventSlim exited = new();
-        connection.Exited += (_, _) => exited.Set();
-        _application.DuringNextFromApp = () => ReplaceConnection(1, reset: true);
-
-        byte[] frames = Encoding.ASCII.GetBytes(CreateLogon().ConstructString()
-            + CreateNOSMessage(2).ConstructString() + CreateNOSMessage(3).ConstructString());
-        client.GetStream().Write(frames);
-        connection.Start();
-        Assert.That(exited.Wait(TimeSpan.FromSeconds(30)), "the replaced connection's thread ends by itself");
-
-        Assert.That(_application.FromAppCount, Is.EqualTo(1));
-        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(2));
-        Assert.That(_session.IsLoggedOn);
-        Assert.That(DISCONNECTED(), Is.False);
     }
 
     [Test]
