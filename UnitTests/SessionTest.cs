@@ -604,6 +604,26 @@ public class SessionTest : SessionTestBase
     }
 
     [Test]
+    public void AcknowledgementOfOurReset_DropsMessagesThePeerSentBeforeIt()
+    {
+        Logon();
+        var ours = ResetLogon(true);
+        ours.SetField(new EncryptMethod(EncryptMethod.NONE));
+        ours.SetField(new HeartBtInt(1));
+        _session!.Send(ours);
+        SendNOSMessage(5);
+
+        SendLogon(ResetLogon(true), 1);
+        SendNOSMessage(2);
+        SendNOSMessage(3);
+        SendNOSMessage(4);
+
+        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(5));
+        Assert.That(_application.FromAppCount, Is.EqualTo(3));
+        Assert.That(DISCONNECTED(), Is.False);
+    }
+
+    [Test]
     public void LateAcknowledgementOfOurReset_DoesNotResetAgain()
     {
         Logon();

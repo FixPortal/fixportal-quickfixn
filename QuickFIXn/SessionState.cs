@@ -315,24 +315,25 @@ public class SessionState : IDisposable
         return !(_resendRange.BeginSeqNo == 0 && _resendRange.EndSeqNo == 0);
     }
 
+    // FP Enhancement: 2026-12-17 — locked, because a reset on another thread clears the queue while the reader uses it.
     public void Queue(SeqNumType msgSeqNum, Message msg)
     {
-        MsgQueue.TryAdd(msgSeqNum, msg);
+        lock (_sync) { MsgQueue.TryAdd(msgSeqNum, msg); }
     }
 
     public void ClearQueue()
     {
-        MsgQueue.Clear();
+        lock (_sync) { MsgQueue.Clear(); }
     }
 
     public QuickFix.Message? Dequeue(SeqNumType num)
     {
-        return MsgQueue.Remove(num, out Message? msg) ? msg : null;
+        lock (_sync) { return MsgQueue.Remove(num, out Message? msg) ? msg : null; }
     }
 
     public Message? Retrieve(SeqNumType msgSeqNum)
     {
-        return MsgQueue.Remove(msgSeqNum, out Message? msg) ? msg : null;
+        lock (_sync) { return MsgQueue.Remove(msgSeqNum, out Message? msg) ? msg : null; }
     }
 
     /// <summary>
