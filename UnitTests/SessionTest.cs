@@ -1155,6 +1155,66 @@ public class SessionTest : SessionTestBase
     }
 
     [Test]
+    public void MessageHeldAcrossALogonThatKeptTheSequenceIsHandledOnceWhenItEndsBeforeTheResend()
+    {
+        Logon();
+        _application.DuringNextFromApp = () => ReplaceConnection(3, reset: false);
+        SendNOSMessage(2);
+
+        SendNOSMessage(2, possDupFlag: true);
+
+        Assert.That(_application.FromAppCount, Is.EqualTo(1));
+        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(4));
+        Assert.That(DISCONNECTED(), Is.False);
+    }
+
+    [Test]
+    public void ClosingAReplacedConnectionDoesNotDisconnectTheNewOne()
+    {
+        using TcpClient client = new();
+        using TcpClient accepted = Accept(client);
+        _session!.Disconnect("free the session for the reader");
+        using QuickFix.ClientHandlerThread connection = new(accepted, 1, new QuickFix.SocketSettings(), null,
+            new LogFactoryAdapter(new NullLogFactory()));
+        using ManualResetEventSlim exited = new();
+        using ManualResetEventSlim handled = new();
+        connection.Exited += (_, _) => exited.Set();
+        _application.DuringNextFromApp = handled.Set;
+        client.GetStream().Write(Encoding.ASCII.GetBytes(
+            CreateLogon().ConstructString() + CreateNOSMessage(2).ConstructString()));
+        connection.Start();
+        Assert.That(handled.Wait(TimeSpan.FromSeconds(30)), "the order arrives over the first connection");
+        Assert.That(() => _session.NextTargetMsgSeqNum, Is.EqualTo(3).After(30000, 5));
+
+        ReplaceConnection(1, reset: true);
+        client.Client.LingerState = new LingerOption(true, 0);
+        client.Close();
+
+        Assert.That(exited.Wait(TimeSpan.FromSeconds(30)), "the replaced connection's thread ends by itself");
+        Assert.That(DISCONNECTED(), Is.False);
+        Assert.That(_session.IsLoggedOn);
+    }
+
+    private static TcpClient Accept(TcpClient client)
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        client.Connect((IPEndPoint)listener.LocalEndpoint);
+        return listener.AcceptTcpClient();
+    }
+
+    private QuickFix.FIX42.Logon CreateLogon()
+    {
+        QuickFix.FIX42.Logon logon = new();
+        logon.Header.SetField(new TargetCompID(_sessionId.SenderCompID));
+        logon.Header.SetField(new SenderCompID(_sessionId.TargetCompID));
+        logon.Header.SetField(new MsgSeqNum(1));
+        logon.Header.SetField(new SendingTime(DateTime.UtcNow));
+        logon.SetField(new HeartBtInt(30));
+        return logon;
+    }
+
+    [Test]
     public void MessageHeldAcrossAResetWithoutALogonIsNotCounted()
     {
         Logon();
@@ -1179,26 +1239,16 @@ public class SessionTest : SessionTestBase
     [Test]
     public void MessagesLeftFromAReplacedConnectionAreNotPassedToTheNewOne()
     {
-        TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
         using TcpClient client = new();
-        client.Connect((IPEndPoint)listener.LocalEndpoint);
-        using TcpClient accepted = listener.AcceptTcpClient();
-        listener.Stop();
+        using TcpClient accepted = Accept(client);
         _session!.Disconnect("free the session for the reader");
         using QuickFix.ClientHandlerThread connection = new(accepted, 1, new QuickFix.SocketSettings(), null,
             new LogFactoryAdapter(new NullLogFactory()));
         using ManualResetEventSlim exited = new();
         connection.Exited += (_, _) => exited.Set();
-        QuickFix.FIX42.Logon logon = new();
-        logon.Header.SetField(new TargetCompID(_sessionId.SenderCompID));
-        logon.Header.SetField(new SenderCompID(_sessionId.TargetCompID));
-        logon.Header.SetField(new MsgSeqNum(1));
-        logon.Header.SetField(new SendingTime(DateTime.UtcNow));
-        logon.SetField(new HeartBtInt(30));
         _application.DuringNextFromApp = () => ReplaceConnection(1, reset: true);
 
-        byte[] frames = Encoding.ASCII.GetBytes(logon.ConstructString()
+        byte[] frames = Encoding.ASCII.GetBytes(CreateLogon().ConstructString()
             + CreateNOSMessage(2).ConstructString() + CreateNOSMessage(3).ConstructString());
         client.GetStream().Write(frames);
         connection.Start();

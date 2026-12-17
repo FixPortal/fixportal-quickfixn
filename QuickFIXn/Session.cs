@@ -1485,14 +1485,18 @@ public class Session : IDisposable
         {
             PassToApplication(msg, msgType);
         }
-        catch (Exception e) when (arrival != CurrentIncarnation())
+        catch (Exception e)
         {
+            // Not an exception filter: a filter runs while the application may still hold its own locks.
+            if (IsStillExpected(msg, arrival))
+                throw;
+
             Log.Log(LogLevel.Warning, e, "Not rejecting a message whose connection was replaced or whose sequence was reset: {Message}",
                 e.Message);
             return false;
         }
 
-        if (arrival == CurrentIncarnation())
+        if (IsStillExpected(msg, arrival))
             return true;
 
         Log.Log(LogLevel.Warning, "Not counting a message whose connection was replaced or whose sequence was reset while it was handled");
@@ -1503,6 +1507,20 @@ public class Session : IDisposable
     {
         lock (_sync)
             return (_connections, _state.Resets);
+    }
+
+    // After a Logon that kept the sequence, an application message is still the next one unless its resend was handled
+    // first. An admin message is not: it acts on the connection it came over.
+    private bool IsStillExpected(Message msg, (long Connections, long Resets) arrival)
+    {
+        lock (_sync)
+        {
+            if (_state.Resets != arrival.Resets)
+                return false;
+
+            return _connections == arrival.Connections
+                || (msg.IsApp() && msg.Header.GetULong(Tags.MsgSeqNum) == _state.NextTargetMsgSeqNum);
+        }
     }
 
     /// <summary>True while <paramref name="responder"/> is the connection this session uses.</summary>
@@ -1566,8 +1584,12 @@ public class Session : IDisposable
             GenerateLogout(logoutMessage);
         // FP Enhancement: 2026-08-23 — keep the informative reason in LastDisconnectReason
         // instead of collapsing every reset-driven teardown to a generic "Resetting...".
-        Disconnect($"Resetting: {loggedReason}");
-        _state.Reset(loggedReason);
+        // FP Enhancement: 2026-12-17 — under one lock, so a new connection cannot log on between the two and be reset.
+        lock (_sync)
+        {
+            Disconnect($"Resetting: {loggedReason}");
+            _state.Reset(loggedReason);
+        }
     }
 
     private void InitializeResendFields(Message message)
