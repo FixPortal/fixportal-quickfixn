@@ -159,6 +159,13 @@ public class SocketReader : IDisposable
                     return;
                 }
 
+                if (!TryAttach(_qfSession))
+                {
+                    _qfSession = null;
+                    DisconnectClient();
+                    return;
+                }
+
                 _qfSession.Log.Log(LogLevel.Information,
                     "{SessionId} Socket Reader {ReaderId} accepting session {AcceptedSessionId} from {Endpoint}",
                     _qfSession.SessionID, GetHashCode(), _qfSession.SessionID, _tcpClient.Client.RemoteEndPoint);
@@ -206,6 +213,31 @@ public class SocketReader : IDisposable
             HandleBadMessage(msg, e);
         }
     }
+
+    // FP Enhancement: 2026-12-17 — a session has one reader at a time. The thread of a dropped connection may still be
+    // handling its last message; that message is finished and counted before the peer can log on again.
+    private static readonly TimeSpan PreviousReaderWait = TimeSpan.FromSeconds(5);
+
+    private bool TryAttach(Session session)
+    {
+        if (!session.TryAttachReader(_responder, PreviousReaderWait))
+        {
+            session.Log.Log(LogLevel.Error,
+                "Refusing a connection from {Endpoint}: the previous connection's last message is still being processed",
+                _tcpClient.Client.RemoteEndPoint);
+            return false;
+        }
+
+        // The engine may have stopped, or the session been removed, during the wait.
+        if (!_responder.IsShutdownRequested && ReferenceEquals(Session.LookupSession(session.SessionID), session))
+            return true;
+
+        session.DetachReader(_responder);
+        return false;
+    }
+
+    /// <summary>Let another connection work for the session. Call when this reader's thread has finished with it.</summary>
+    internal void Detach() => _qfSession?.DetachReader(_responder);
 
     protected void HandleBadMessage(string msg, Exception e)
     {
@@ -292,7 +324,7 @@ public class SocketReader : IDisposable
 
         if (disconnectNeeded)
         {
-            // FP Enhancement: 2026-12-17 — a replaced connection must not take down the one that replaced it.
+            // FP Enhancement: 2026-12-17 — a connection that was already dropped keeps the reason it was dropped for.
             if (quickFixSession is not null && quickFixSession.IsConnectedTo(_responder))
                 quickFixSession.Disconnect(reason);
             else

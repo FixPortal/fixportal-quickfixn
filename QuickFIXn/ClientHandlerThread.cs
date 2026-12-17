@@ -63,6 +63,8 @@ internal class ClientHandlerThread : IResponder, IDisposable
         _thread = null;
     }
 
+    internal bool IsShutdownRequested => _isShutdownRequested;
+
     private void Run()
     {
         while (!_isShutdownRequested)
@@ -77,6 +79,7 @@ internal class ClientHandlerThread : IResponder, IDisposable
             }
         }
 
+        _socketReader.Detach();
         OnExited();
     }
 

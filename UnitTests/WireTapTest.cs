@@ -32,7 +32,14 @@ public class WireTapTest
         public List<SessionID> QueueCleared { get; } = new();
         public List<OutboundCapture> Outbound { get; } = new();
 
-        public void OnInbound(SessionID sessionId, string rawFrame) => Inbound.Add(rawFrame);
+        public Action? DuringNextInbound { get; set; }
+        public void OnInbound(SessionID sessionId, string rawFrame)
+        {
+            Inbound.Add(rawFrame);
+            Action? during = DuringNextInbound;
+            DuringNextInbound = null;
+            during?.Invoke();
+        }
         public void OnInboundDiscarded(SessionID sessionId, string rawFrame) => Discarded.Add(rawFrame);
         public void OnInboundQueued(SessionID sessionId, SeqNumType seqNum) => Queued.Add(seqNum);
         public void OnInboundReplayPrepare(SessionID sessionId, SeqNumType seqNum) => ReplayPrepared.Add(seqNum);
@@ -243,6 +250,26 @@ public class WireTapTest
         session.Disconnect("test");
 
         Assert.That(tap.QueueCleared, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void Frame_is_not_processed_when_the_sequence_is_reset_while_it_is_tapped()
+    {
+        var tap = new RecordingWireTap();
+        var session = BuildAcceptor(tap);
+        SendLogonTo(session);
+        tap.DuringNextInbound = () =>
+        {
+            var reset = new QuickFix.FIX42.Logon(new EncryptMethod(EncryptMethod.NONE), new HeartBtInt(1));
+            reset.SetField(new ResetSeqNumFlag(true));
+            session.Send(reset);
+        };
+
+        session.Next(CreateNos(2).ConstructString());
+
+        Assert.That(_application.FromAppCount, Is.Zero);
+        Assert.That(session.NextTargetMsgSeqNum, Is.EqualTo(1));
+        Assert.That(session.IsResendRequested, Is.False);
     }
 
     [Test]
