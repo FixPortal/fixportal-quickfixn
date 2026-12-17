@@ -75,6 +75,22 @@ public class OneReaderTest : SessionTestBase
         public Group? Create(string beginString, string msgType, int groupCounterTag) => _inner.Create(beginString, msgType, groupCounterTag);
     }
 
+    private sealed class FailingLog : ILogFactory, ILog
+    {
+        public volatile bool Fails;
+        public ILog Create(SessionID sessionId) => this;
+        public ILog CreateNonSessionLog() => new NullLog();
+        public void Clear() { }
+        public void OnIncoming(string msg) { }
+        public void OnOutgoing(string msg) { }
+        public void OnEvent(string text)
+        {
+            if (Fails)
+                throw new ObjectDisposedException(nameof(FailingLog));
+        }
+        public void Dispose() { }
+    }
+
     /// <summary>Runs an action when an incoming-message entry starting with some text is logged.</summary>
     private sealed class HookedLog(string start, Action hook) : ILogFactory, ILog
     {
@@ -342,6 +358,23 @@ public class OneReaderTest : SessionTestBase
 
         Assert.That(connection.Ends());
         Assert.That(_session!.HasResponder, Is.False);
+    }
+
+    [Test]
+    public void StoppedReaderThreadEndsEvenIfTheLogFails()
+    {
+        FailingLog log = new();
+        ReplaceSession(log: log);
+        using ManualResetEventSlim loggedOn = new();
+        _application.LoggedOn = loggedOn.Set;
+        using Connection connection = new(CreateLogon(1));
+        Assert.That(loggedOn.Wait(Timeout));
+        log.Fails = true;
+
+        connection.StopThread();
+
+        Assert.That(connection.Ends());
+        log.Fails = false;
     }
 
     [Test]
