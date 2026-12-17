@@ -294,7 +294,8 @@ public class SocketReader : IDisposable
 
         if (disconnectNeeded)
         {
-            if (quickFixSession is not null && quickFixSession.HasResponder)
+            // FP Enhancement: 2026-12-17 — a replaced connection must not take down the one that replaced it.
+            if (quickFixSession is not null && quickFixSession.IsConnectedTo(_responder))
                 quickFixSession.Disconnect(reason);
             else
                 DisconnectClient();
