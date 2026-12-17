@@ -246,7 +246,9 @@ public class SocketReader : IDisposable
         }
         catch (Exception e)
         {
-            _qfSession.Log.Log(LogLevel.Error, e, "Error while closing the connection: {Message}", e.Message);
+            // Nothing above this thread would catch a second failure, such as a log that is already disposed.
+            try { _qfSession.Log.Log(LogLevel.Error, e, "Error while closing the connection: {Message}", e.Message); }
+            catch { }
         }
         finally
         {

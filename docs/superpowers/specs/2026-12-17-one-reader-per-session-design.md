@@ -43,7 +43,7 @@ Another thread can still reset the sequence while a message is in progress, thro
 
 - The session notes the reset count when the reader hands it a message, before the wire tap, and checks in the same step that the message came from the connection in use. With one reader, one field is enough.
 - A message whose count is out of date is not passed to the application. The wire tap and the message log already have it, and a warning is logged.
-- The check and the count happen under the session lock. So do the check and the number used by a reject. `FromAdmin`, `FromApp` and `OnLogon` are never called under that lock. The reply to a test request is built outside it, because a message factory belongs to the application and may stall. Rejects, resend requests and Logon replies are built under it, so a factory that stalls on one of those also delays `Disconnect`. `FromEarlyIntercept` can still see a message whose count is out of date.
+- The check and the count happen under the session lock. So do the check and the number used by a reject. `FromAdmin`, `FromApp` and `OnLogon` are never called under that lock. The reply to a test request is built outside it, because a message factory belongs to the application and may stall. Rejects, resend requests, Logouts and Logon replies are built under it, so a factory that stalls on one of those also delays `Disconnect`. `FromEarlyIntercept` can still see a message whose count is out of date.
 - A reset that a Logon itself asks for moves the note forward, because that Logon starts the new sequence.
 
 ### 3. A resend stops when its connection is dropped
