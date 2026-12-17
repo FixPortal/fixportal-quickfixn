@@ -707,25 +707,46 @@ public class Session : IDisposable
     public void Next(string msgStr)
     {
         _arrivalSequence = _state.Resets;
+        NextArrival(msgStr);
+    }
+
+    // FP Enhancement: 2026-12-17 — a message read before its connection was dropped must not be processed: the sequence may
+    // have been reset since. One lock, so that a reset cannot come between the check and the note of the sequence.
+    /// <summary>
+    /// Process a message read from <paramref name="reader"/>, or record it without processing it if this session no longer
+    /// uses that connection
+    /// </summary>
+    internal void NextFrom(IResponder reader, string msgStr)
+    {
+        bool connected;
+        lock (_sync)
+        {
+            connected = IsConnectedTo(reader);
+            _arrivalSequence = _state.Resets;
+        }
+
+        if (connected)
+            NextArrival(msgStr);
+        else
+            Discard(msgStr);
+    }
+
+    private void NextArrival(string msgStr)
+    {
         try
         {
-            NextArrival(msgStr);
+            // FP Enhancement: capture the verbatim inbound frame once per wire arrival, before parsing
+            // and before any field redaction (queued-message replay re-enters via NextMessage, not
+            // here, so this fires exactly once per arrival). See IFixWireTap.
+            TapInbound(msgStr);
+            NextMessage(msgStr);
+            _state.LastProcessedMessageWasQueued = false;
+            NextQueued();
         }
         finally
         {
             _arrivalSequence = null;
         }
-    }
-
-    private void NextArrival(string msgStr)
-    {
-        // FP Enhancement: capture the verbatim inbound frame once per wire arrival, before parsing
-        // and before any field redaction (queued-message replay re-enters via NextMessage, not
-        // here, so this fires exactly once per arrival). See IFixWireTap.
-        TapInbound(msgStr);
-        NextMessage(msgStr);
-        _state.LastProcessedMessageWasQueued = false;
-        NextQueued();
     }
 
     // FP Enhancement: invoke the capture wire-tap. A throwing tap must never disrupt FIX
@@ -838,13 +859,12 @@ public class Session : IDisposable
         }
     }
 
-    // FP Enhancement: 2026-12-17 — a message read before its connection was dropped must not reach the one that replaced
-    // it: its number belongs to the old connection. It is recorded, because the peer may never send it again.
+    // FP Enhancement: 2026-12-17 — recorded, because the peer may never send it again.
     /// <summary>
     /// Record a message read from a connection this session no longer uses, without processing it
     /// </summary>
     /// <param name="msgStr"></param>
-    internal void Discard(string msgStr)
+    private void Discard(string msgStr)
     {
         TapInboundDiscarded(msgStr);
         LogIncoming(msgStr);
@@ -1192,8 +1212,13 @@ public class Session : IDisposable
     {
         if (!Verify(testRequest))
             return;
-        GenerateHeartbeat(testRequest);
-        IfSequenceIsCurrent(_state.IncrNextTargetMsgSeqNum);
+        // Built outside the lock: a message factory belongs to the application and may stall.
+        Message heartbeat = CreateHeartbeat(testRequest);
+        IfSequenceIsCurrent(() =>
+        {
+            SendRaw(heartbeat);
+            _state.IncrNextTargetMsgSeqNum();
+        });
     }
 
     protected void NextResendRequest(Message resendReq)
@@ -1394,7 +1419,7 @@ public class Session : IDisposable
 
         if (newSeqNo < _state.NextTargetMsgSeqNum)
         {
-            GenerateReject(sequenceReset, FixValues.SessionRejectReason.VALUE_IS_INCORRECT);
+            IfSequenceIsCurrent(() => GenerateReject(sequenceReset, FixValues.SessionRejectReason.VALUE_IS_INCORRECT));
             return;
         }
 
@@ -1706,6 +1731,10 @@ public class Session : IDisposable
             // called again on reconnect. Without this, LastDisconnectReason would keep
             // reporting the prior connection's reason for the life of the new one.
             _state.LastDisconnectReason = "";
+            // FP Enhancement: 2026-12-17 — a Logon that was being handled when the last connection was dropped may have set
+            // these after Disconnect cleared them.
+            _state.ReceivedReset = false;
+            _state.SentReset = false;
         }
     }
 
@@ -2048,6 +2077,11 @@ public class Session : IDisposable
 
     public void GenerateHeartbeat(Message testRequest)
     {
+        SendRaw(CreateHeartbeat(testRequest));
+    }
+
+    private Message CreateHeartbeat(Message testRequest)
+    {
         Message heartbeat = _msgFactory.Create(SessionID.BeginString, Fields.MsgType.HEARTBEAT);
         InitializeHeader(heartbeat);
         try
@@ -2060,7 +2094,7 @@ public class Session : IDisposable
         }
         catch (FieldNotFoundException)
         { }
-        SendRaw(heartbeat);
+        return heartbeat;
     }
 
     // FP Enhancement: 2026-06-08 — thread the offending field value through the MessageBuilder bridge so the value carried by TagException reaches GenerateReject's reject-log event; the producer side was previously unwired (value always defaulted to empty).

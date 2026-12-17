@@ -43,11 +43,52 @@ public class OneReaderTest : SessionTestBase
         public void Dispose() => _inner.Dispose();
     }
 
-    private sealed class ReplayTap(Action beforeReplay) : IFixWireTap
+    private sealed class HookedTap : IFixWireTap
     {
-        public void OnInbound(SessionID sessionId, string rawFrame) { }
+        public Action? DuringNextInbound { get; set; }
+        public Action? BeforeReplay { get; init; }
+
+        public void OnInbound(SessionID sessionId, string rawFrame)
+        {
+            Action? during = DuringNextInbound;
+            DuringNextInbound = null;
+            during?.Invoke();
+        }
+
         public void OnOutbound(SessionID sessionId, string rawFrame, bool transmitted) { }
-        public void OnInboundReplayPrepare(SessionID sessionId, SeqNumType seqNum) => beforeReplay();
+        public void OnInboundReplayPrepare(SessionID sessionId, SeqNumType seqNum) => BeforeReplay?.Invoke();
+    }
+
+    /// <summary>Runs an action while a message of one type is being built.</summary>
+    private sealed class HookedMessageFactory(string hookedType, Action hook) : IMessageFactory
+    {
+        private readonly DefaultMessageFactory _inner = new();
+
+        public ICollection<string> GetSupportedBeginStrings() => _inner.GetSupportedBeginStrings();
+        public Message Create(string beginString, string msgType)
+        {
+            if (msgType == hookedType)
+                hook();
+            return _inner.Create(beginString, msgType);
+        }
+        public Message Create(string beginString, ApplVerID applVerId, string msgType) => _inner.Create(beginString, applVerId, msgType);
+        public Group? Create(string beginString, string msgType, int groupCounterTag) => _inner.Create(beginString, msgType, groupCounterTag);
+    }
+
+    /// <summary>Runs an action when an incoming-message entry starting with some text is logged.</summary>
+    private sealed class HookedLog(string start, Action hook) : ILogFactory, ILog
+    {
+        public ILog Create(SessionID sessionId) => this;
+        public ILog CreateNonSessionLog() => new NullLog();
+        public void Clear() { }
+        public void OnIncoming(string msg)
+        {
+            if (msg.StartsWith(start, StringComparison.Ordinal))
+                hook();
+        }
+        public void OnOutgoing(string msg) { }
+        public void OnEvent(string text) { }
+        public void Dispose() { }
     }
 
     private sealed class SingleStoreFactory(IMessageStore store) : IMessageStoreFactory
@@ -99,6 +140,7 @@ public class OneReaderTest : SessionTestBase
         }
 
         public bool Ends() => _exited.Wait(Timeout);
+        public void StopThread() => _handler.Shutdown("stopped by the engine");
 
         public void Dispose()
         {
@@ -122,6 +164,18 @@ public class OneReaderTest : SessionTestBase
     {
         _session!.Dispose();
         _session2!.Dispose();
+    }
+
+    private Session ReplaceSession(bool isInitiator = false, IMessageStore? store = null, IFixWireTap? tap = null,
+        IMessageFactory? messageFactory = null, ILogFactory? log = null)
+    {
+        _session!.Dispose();
+        _session = new Session(isInitiator, _application,
+            store is null ? new MemoryStoreFactory() : new SingleStoreFactory(store), _sessionId,
+            new DataDictionaryProvider(), new SessionSchedule(_config), isInitiator ? 30 : 0,
+            new LogFactoryAdapter(log ?? new NullLogFactory()), messageFactory ?? new DefaultMessageFactory(), "blah",
+            tap) { CheckLatency = false };
+        return _session;
     }
 
     private T Address<T>(T message, SeqNumType seqNum) where T : Message
@@ -246,18 +300,72 @@ public class OneReaderTest : SessionTestBase
     [Test]
     public void QueuedMessageIsDroppedWhenANewSessionDayStarts()
     {
-        _session!.Dispose();
         AgeingStore store = new();
-        _session = new Session(false, _application, new SingleStoreFactory(store), _sessionId,
-            new DataDictionaryProvider(), new SessionSchedule(_config), 0,
-            new LogFactoryAdapter(new NullLogFactory()), new DefaultMessageFactory(), "blah",
-            new ReplayTap(store.Age)) { CheckLatency = false };
+        ReplaceSession(store: store, tap: new HookedTap { BeforeReplay = store.Age });
         LogOnDirectly();
         Receive(CreateOrder(3));
         Receive(CreateOrder(2));
 
         Assert.That(_application.FromAppCount, Is.EqualTo(1));
-        Assert.That(_session.NextTargetMsgSeqNum, Is.EqualTo(1));
+        Assert.That(_session!.NextTargetMsgSeqNum, Is.EqualTo(1));
         Assert.That(_session.IsResendRequested, Is.False);
+    }
+
+    [Test]
+    public void LogonDroppedHalfwayDoesNotChangeHowTheNextOneResets()
+    {
+        HookedTap tap = new();
+        Session session = ReplaceSession(isInitiator: true, tap: tap);
+        session.ResetOnLogon = true;
+        session.SetResponder(_responder = new SessionTestSupport.MockResponder());
+        session.Next();
+        tap.DuringNextInbound = () => session.Disconnect("dropped by the operator");
+        Receive(CreateLogon(1, reset: true));
+
+        session.SetResponder(_responder = new SessionTestSupport.MockResponder());
+        session.Next();
+        Receive(CreateLogon(1, reset: true));
+
+        Assert.That(session.IsLoggedOn);
+        Assert.That(session.NextSenderMsgSeqNum, Is.EqualTo(2));
+    }
+
+    [Test]
+    public void StoppedReaderThreadLeavesNoConnectionBehind()
+    {
+        using ManualResetEventSlim loggedOn = new();
+        _application.LoggedOn = loggedOn.Set;
+        using Connection connection = new(CreateLogon(1));
+        Assert.That(loggedOn.Wait(Timeout));
+
+        connection.StopThread();
+
+        Assert.That(connection.Ends());
+        Assert.That(_session!.HasResponder, Is.False);
+    }
+
+    [Test]
+    public void MessageReadBeforeAResetIsNotAnsweredInTheNewSequence()
+    {
+        Session session = ReplaceSession(log: new HookedLog("Incoming 5", () => _session!.Reset("reset by the operator")));
+
+        using Connection connection = new(CreateLogon(1), Address(new QuickFix.FIX42.Logout(), 2));
+
+        Assert.That(connection.Ends());
+        Assert.That(session.NextTargetMsgSeqNum, Is.EqualTo(1));
+        Assert.That(session.NextSenderMsgSeqNum, Is.EqualTo(1));
+    }
+
+    [Test]
+    public void TestRequestIsNotAnsweredInTheNewSequence()
+    {
+        Session session = ReplaceSession(messageFactory: new HookedMessageFactory(MsgType.HEARTBEAT,
+            () => _session!.Reset("reset by the operator")));
+        LogOnDirectly();
+
+        Receive(Address(new QuickFix.FIX42.TestRequest(new TestReqID("1")), 2));
+
+        Assert.That(session.NextTargetMsgSeqNum, Is.EqualTo(1));
+        Assert.That(session.NextSenderMsgSeqNum, Is.EqualTo(1));
     }
 }
