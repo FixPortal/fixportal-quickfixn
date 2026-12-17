@@ -6,6 +6,11 @@ public class MockApplication : QuickFix.IApplication
 {
     public Exception? FromAppException { get; set; }
     public Exception? FromAdminException { get; set; }
+
+    /// <summary>Runs once, inside the next FromApp, before it throws or returns.</summary>
+    public Action? DuringNextFromApp { get; set; }
+
+    public int FromAppCount { get; private set; }
     public Exception? ToAppException { get; set; }
     public Exception? ToAdminException { get; set; }
 
@@ -29,6 +34,10 @@ public class MockApplication : QuickFix.IApplication
 
     public void FromApp(QuickFix.Message message, QuickFix.SessionID sessionId)
     {
+        FromAppCount++;
+        Action? during = DuringNextFromApp;
+        DuringNextFromApp = null;
+        during?.Invoke();
         if (FromAppException is not null)
             throw FromAppException;
     }

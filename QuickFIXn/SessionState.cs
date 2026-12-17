@@ -34,6 +34,7 @@ public class SessionState : IDisposable
     private long _logoutTimeoutAsMilliSecs = 2 * 1000;
     private readonly ResendRange _resendRange = new ();
     private MessagesBySeqNum _msgQueue = new ();
+    private long _resets;
 
     #endregion
 
@@ -429,6 +430,15 @@ public class SessionState : IDisposable
         }
     }
 
+    // FP Enhancement: 2026-12-17 — see Session.Verify.
+    /// <summary>
+    /// How many times the sequence has been reset since this object was made
+    /// </summary>
+    internal long Resets
+    {
+        get { lock (_sync) { return _resets; } }
+    }
+
     /// <summary>
     /// Reset the MessageStore
     /// </summary>
@@ -437,6 +447,7 @@ public class SessionState : IDisposable
     {
         lock (_sync)
         {
+            _resets++;
             MessageStore.Reset();
             Log.Log(LogLevel.Information, "Session reset: {Reason}", reason);
         }
