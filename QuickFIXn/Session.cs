@@ -1099,6 +1099,15 @@ public class Session : IDisposable
             }
         }
 
+        else if (_state.ReceivedReset)
+        {
+            // FP Enhancement: 2026-12-17 — the acknowledgement of our own reset. What the peer sent before it, and we
+            // queued, has numbers of the old sequence.
+            _state.ClearQueue();
+            _state.ResetResendRange();
+            TapInboundQueueCleared();
+        }
+
         if (peerRequestsReset)
             _state.SentReset = false;
 
@@ -2137,8 +2146,15 @@ public class Session : IDisposable
     {
         ClearResentOutboundHistory();
         _resentTracker.Clear();
-        _state.Reset(loggedReason);
-        TapInboundQueueCleared();
+        try
+        {
+            _state.Reset(loggedReason);
+        }
+        finally
+        {
+            // The queue is cleared even if the store then fails.
+            TapInboundQueueCleared();
+        }
     }
 
     // FP Enhancement: 2026-05-24 — emit XML + JSON renderings of tracked messages via Log.OnIncomingAndOutgoing. Tracked messages are those whose rendered string is present in SessionID.SessionLogIdentifiers (populated by application code).
