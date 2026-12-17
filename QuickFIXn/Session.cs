@@ -722,7 +722,8 @@ public class Session : IDisposable
         lock (_sync)
         {
             connected = IsConnectedTo(reader);
-            _arrivalSequence = _state.Resets;
+            if (connected)
+                _arrivalSequence = _state.Resets;
         }
 
         if (connected)

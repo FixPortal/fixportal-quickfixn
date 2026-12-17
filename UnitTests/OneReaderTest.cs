@@ -390,6 +390,17 @@ public class OneReaderTest : SessionTestBase
     }
 
     [Test]
+    public void DiscardedMessageLeavesNoSequenceBehind()
+    {
+        LogOnDirectly();
+        _session!.NextFrom(new SessionTestSupport.MockResponder(), CreateOrder(2).ConstructString());
+        _session.Reset("reset by the operator");
+
+        Assert.That(_application.FromAppCount, Is.Zero);
+        Assert.That(_session.Verify(CreateOrder(1)));
+    }
+
+    [Test]
     public void TestRequestIsNotAnsweredInTheNewSequence()
     {
         Session session = ReplaceSession(messageFactory: new HookedMessageFactory(MsgType.HEARTBEAT,
