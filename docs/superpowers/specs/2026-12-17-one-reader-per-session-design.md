@@ -1,6 +1,6 @@
 # One reader per session
 
-Date: 2026-12-17. Status: proposed, not approved. Base: `fpsim` at `f4184e0b`, plus the fixes in `1.14.1-fixportal.17`.
+Date: 2026-12-17. Status: approved by Chris on 2026-12-17, not built. Base: `fpsim` at `f4184e0b`, plus the fixes in `1.14.1-fixportal.17`.
 
 ## Problem
 
@@ -58,7 +58,7 @@ With one reader, the connection counter in `Verify` and the check before a late 
 
 **A peer cannot log on again while the application is still handling its last message.** Today it can. If a handler never returns, the peer is locked out until the process restarts.
 
-I recommend accepting this. Letting the peer in is what causes the faults above, and a handler that never returns is a fault that an operator needs to see. The error log names it. There should be no setting that lets the peer in anyway, because it would bring the faults back.
+Chris accepted this on 2026-12-17. Letting the peer in is what causes the faults above, and a handler that never returns is a fault that an operator needs to see. The error log names it. There should be no setting that lets the peer in anyway, because it would bring the faults back.
 
 UNVERIFIED: how long handlers stall in practice in the simulator and in QF. Refuted or confirmed by measuring the time spent in `FromApp`. If stalls of more than a few seconds are normal in either, fix those first.
 
@@ -88,7 +88,3 @@ Each is written first and seen to fail, and uses signals instead of delays.
 ## Before QF takes it
 
 QF stays on `.13` until this is released. `FixWireTapAdapter` in `fixportal-engine` must implement `OnInboundDiscarded`, and QF's own tests must be run for sessions that reset and for sessions that keep their numbers.
-
-## Decision needed
-
-Is it acceptable that a peer cannot log on again until the application has finished with its last message?
