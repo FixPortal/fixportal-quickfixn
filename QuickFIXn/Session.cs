@@ -1481,6 +1481,7 @@ public class Session : IDisposable
         // FP Enhancement: 2026-12-17 — the application may hold a message while another thread drops this connection and
         // the peer logs on over a new one, or while the sequence is reset. The message's number then no longer belongs to
         // the sequence in use: it must not be counted, and no reject may name it.
+        // After a Logon that kept the sequence, the peer resends it, and the resend is what counts.
         try
         {
             PassToApplication(msg, msgType);
@@ -1488,7 +1489,7 @@ public class Session : IDisposable
         catch (Exception e)
         {
             // Not an exception filter: a filter runs while the application may still hold its own locks.
-            if (IsStillExpected(msg, arrival))
+            if (arrival == CurrentIncarnation())
                 throw;
 
             Log.Log(LogLevel.Warning, e, "Not rejecting a message whose connection was replaced or whose sequence was reset: {Message}",
@@ -1496,7 +1497,7 @@ public class Session : IDisposable
             return false;
         }
 
-        if (IsStillExpected(msg, arrival))
+        if (arrival == CurrentIncarnation())
             return true;
 
         Log.Log(LogLevel.Warning, "Not counting a message whose connection was replaced or whose sequence was reset while it was handled");
@@ -1507,20 +1508,6 @@ public class Session : IDisposable
     {
         lock (_sync)
             return (_connections, _state.Resets);
-    }
-
-    // After a Logon that kept the sequence, an application message is still the next one unless its resend was handled
-    // first. An admin message is not: it acts on the connection it came over.
-    private bool IsStillExpected(Message msg, (long Connections, long Resets) arrival)
-    {
-        lock (_sync)
-        {
-            if (_state.Resets != arrival.Resets)
-                return false;
-
-            return _connections == arrival.Connections
-                || (msg.IsApp() && msg.Header.GetULong(Tags.MsgSeqNum) == _state.NextTargetMsgSeqNum);
-        }
     }
 
     /// <summary>True while <paramref name="responder"/> is the connection this session uses.</summary>
