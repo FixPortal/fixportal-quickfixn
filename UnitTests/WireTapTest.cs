@@ -1,5 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
 using NUnit.Framework;
 using QuickFix;
 using QuickFix.Fields;
@@ -22,12 +26,14 @@ public class WireTapTest
     private sealed class RecordingWireTap : IFixWireTap
     {
         public List<string> Inbound { get; } = new();
+        public List<string> Discarded { get; } = new();
         public List<SeqNumType> Queued { get; } = new();
         public List<SeqNumType> ReplayPrepared { get; } = new();
         public List<SessionID> QueueCleared { get; } = new();
         public List<OutboundCapture> Outbound { get; } = new();
 
         public void OnInbound(SessionID sessionId, string rawFrame) => Inbound.Add(rawFrame);
+        public void OnInboundDiscarded(SessionID sessionId, string rawFrame) => Discarded.Add(rawFrame);
         public void OnInboundQueued(SessionID sessionId, SeqNumType seqNum) => Queued.Add(seqNum);
         public void OnInboundReplayPrepare(SessionID sessionId, SeqNumType seqNum) => ReplayPrepared.Add(seqNum);
         public void OnInboundQueueCleared(SessionID sessionId) => QueueCleared.Add(sessionId);
@@ -237,6 +243,60 @@ public class WireTapTest
         session.Disconnect("test");
 
         Assert.That(tap.QueueCleared, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public void Inbound_discarded_fires_for_a_frame_left_from_a_dropped_connection()
+    {
+        var tap = new RecordingWireTap();
+        var session = BuildAcceptor(tap);
+        session.Disconnect("free the session for the reader");
+        _application.DuringNextFromApp = () => session.Disconnect("dropped by the operator");
+        var logon = new QuickFix.FIX42.Logon();
+        logon.Header.SetField(new TargetCompID(_sessionId.SenderCompID));
+        logon.Header.SetField(new SenderCompID(_sessionId.TargetCompID));
+        logon.Header.SetField(new MsgSeqNum(1));
+        logon.Header.SetField(new SendingTime(DateTime.UtcNow));
+        logon.SetField(new HeartBtInt(30));
+        string[] frames = [logon.ConstructString(), CreateNos(2).ConstructString(), CreateNos(3).ConstructString()];
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        using TcpClient client = new();
+        client.Connect((IPEndPoint)listener.LocalEndpoint);
+        using TcpClient accepted = listener.AcceptTcpClient();
+        using ClientHandlerThread connection = new(accepted, 1, new SocketSettings(), null,
+            new LogFactoryAdapter(new NullLogFactory()));
+        using ManualResetEventSlim exited = new();
+        connection.Exited += (_, _) => exited.Set();
+
+        // One write, so the reader holds the last frame when the first order's handler drops the connection.
+        client.GetStream().Write(Encoding.ASCII.GetBytes(string.Concat(frames)));
+        connection.Start();
+        Assert.That(exited.Wait(TimeSpan.FromSeconds(30)), "the dropped connection's thread ends by itself");
+
+        Assert.That(_application.FromAppCount, Is.EqualTo(1));
+        Assert.That(tap.Inbound, Is.EqualTo(frames[..2]));
+        Assert.That(tap.Discarded, Is.EqualTo(frames[2..]));
+    }
+
+    [Test]
+    public void Inbound_queue_cleared_fires_when_a_logon_resets_the_sequence()
+    {
+        var tap = new RecordingWireTap();
+        var session = BuildAcceptor(tap);
+        SendLogonTo(session);
+        session.Next(CreateNos(5).ConstructString());
+        var logon = new QuickFix.FIX42.Logon();
+        logon.Header.SetField(new TargetCompID(_sessionId.SenderCompID));
+        logon.Header.SetField(new SenderCompID(_sessionId.TargetCompID));
+        logon.Header.SetField(new MsgSeqNum(1));
+        logon.Header.SetField(new SendingTime(DateTime.UtcNow));
+        logon.SetField(new HeartBtInt(1));
+        logon.SetField(new ResetSeqNumFlag(true));
+
+        session.Next(logon.ConstructString());
+
+        Assert.That(tap.QueueCleared, Is.EqualTo(new[] { _sessionId }));
     }
 
     [Test]

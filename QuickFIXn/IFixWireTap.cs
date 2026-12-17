@@ -65,6 +65,13 @@ public interface IFixWireTap
     /// <param name="sessionId">The session whose queue was cleared.</param>
     void OnInboundQueueCleared(SessionID sessionId) { }
 
+    /// <summary>Called instead of <see cref="OnInbound"/> for a frame that was read from a connection the session had
+    /// already dropped. The frame is never processed: neither <c>FromAdmin</c> nor <c>FromApp</c> will see it, and the
+    /// peer may never send it again. Record it without leaving anything pending for a callback.</summary>
+    /// <param name="sessionId">The session the frame arrived on.</param>
+    /// <param name="rawFrame">The exact wire bytes, SOH-delimited, before parsing or redaction.</param>
+    void OnInboundDiscarded(SessionID sessionId, string rawFrame) { }
+
     /// <summary>Called for every outbound frame with the verbatim, pre-redaction body and the
     /// transmitted disposition (M1). Fires inside the <c>_sync</c> lock after the responder call
     /// (or after the null-responder check) so the disposition is definitive at call time.</summary>
