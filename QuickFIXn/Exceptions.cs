@@ -94,6 +94,10 @@ public class MessageFactoryNotFound : QuickFIXException
 /// </summary>
 public class UnsupportedMessageType : QuickFIXException
 {
+    // FP Enhancement: 2026-12-18 - Opt in to an admission result without changing legacy rejects.
+    public int? BusinessRejectReason { get; init; }
+    public string? BusinessRejectRefId { get; init; }
+
     public UnsupportedMessageType()
         : base()
     { }
