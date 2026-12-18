@@ -166,4 +166,46 @@ public partial class Session
         report.LoggedOn = IsLoggedOn;
         report.ResetPolicyObserved = new(ResetOnLogon, ResetOnLogout, ResetOnDisconnect);
     }
+
+    private void RejectAdmission(Message message, UnsupportedMessageType refusal)
+    {
+        var arrival = CurrentInbound;
+        ulong number = message.Header.GetULong(Tags.MsgSeqNum);
+        using (EnterSession())
+        {
+            AdmissionRejectResult result = new(AdmissionRejectStatus.SequenceStale);
+            try
+            {
+                IfSequenceIsCurrent(() =>
+                {
+                    int reason = refusal.BusinessRejectReason ?? BusinessRejectReason.UNKNOWN_MESSAGE_TYPE;
+                    if (!FixValues.BusinessRejectReason.RejText.ContainsKey(reason))
+                    {
+                        Log.LogWarning("Unknown business reject reason {Reason}, using 3", reason);
+                        reason = BusinessRejectReason.UNKNOWN_MESSAGE_TYPE;
+                    }
+                    var (reject, _, text) = BuildBusinessMessageReject(message, reason);
+                    string? reference = refusal.BusinessRejectRefId;
+                    if (reference is { Length: > 0 and <= 64 } && !reference.Contains('\u0001')
+                        && reject.Header.GetString(Tags.MsgType) == MsgType.BUSINESS_MESSAGE_REJECT)
+                        reject.SetField(new BusinessRejectRefID(reference));
+                    reject.SetField(new Text(text));
+
+                    // A custom factory may have reentered the session during construction.
+                    if (!IsSequenceCurrent()) return;
+                    _state.IncrNextTargetMsgSeqNum();
+                    var report = new OutboundSendReport();
+                    result = new AdmissionRejectResult(AdmissionRejectStatus.Consumed, report);
+                    try { SendCore(reject, 0, report); }
+                    catch (Exception failure) { report.Failure = failure; }
+                });
+            }
+            catch (Exception failure)
+            {
+                result = new AdmissionRejectResult(AdmissionRejectStatus.NotConsumed, Failure: failure);
+            }
+            if (Application is IAdmissionRejectObserver observer)
+                EnqueueObserver(() => observer.OnAdmissionReject(SessionID, arrival, number, result));
+        }
+    }
 }

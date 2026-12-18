@@ -1099,8 +1099,13 @@ public partial class Session : IDisposable
         }
         catch (UnsupportedMessageType e)
         {
-            Log.Log(LogLevel.Error, e, "Unsupported message type: {Message}", e.Message);
-            IfSequenceIsCurrent(() => GenerateBusinessMessageReject(message!, Fields.BusinessRejectReason.UNKNOWN_MESSAGE_TYPE, 0));
+            if (e.BusinessRejectReason.HasValue || e.BusinessRejectRefId != null)
+                RejectAdmission(message!, e);
+            else
+            {
+                Log.Log(LogLevel.Error, e, "Unsupported message type: {Message}", e.Message);
+                IfSequenceIsCurrent(() => GenerateBusinessMessageReject(message!, Fields.BusinessRejectReason.UNKNOWN_MESSAGE_TYPE, 0));
+            }
         }
         catch (FieldNotFoundException e)
         {
@@ -1951,6 +1956,15 @@ public partial class Session : IDisposable
 
     protected void GenerateBusinessMessageReject(Message message, int err, int field)
     {
+        var (reject, msgSeqNum, reason) = BuildBusinessMessageReject(message, err);
+        _state.IncrNextTargetMsgSeqNum();
+        reject.SetField(new Text(reason));
+        Log.Log(LogLevel.Information, "Reject sent for Message: {MsgSeqNum} Reason: {Reason}", msgSeqNum, reason);
+        SendRaw(reject);
+    }
+
+    private (Message Reject, ulong Number, string Reason) BuildBusinessMessageReject(Message message, int err)
+    {
         string msgType = message.Header.GetString(Tags.MsgType);
         SeqNumType msgSeqNum = message.Header.GetULong(Tags.MsgSeqNum);
         string reason = FixValues.BusinessRejectReason.RejText[err];
@@ -1970,12 +1984,7 @@ public partial class Session : IDisposable
         }
         InitializeHeader(reject);
         reject.SetField(new RefSeqNum(msgSeqNum));
-        _state.IncrNextTargetMsgSeqNum();
-
-
-        reject.SetField(new Text(reason));
-        Log.Log(LogLevel.Information, "Reject sent for Message: {MsgSeqNum} Reason: {Reason}", msgSeqNum, reason);
-        SendRaw(reject);
+        return (reject, msgSeqNum, reason);
     }
 
     private Message CreateResendRequest(string beginString, SeqNumType startSeqNum, SeqNumType endSeqNum)
