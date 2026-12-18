@@ -71,6 +71,24 @@ public partial class Session
     private ConnectionToken? CaptureUnderLock() => _responder == null ? null :
         new ConnectionToken(this, _transportSerial, _incarnation, _state.Resets);
 
+    public ConnectionToken? CaptureConnection()
+    {
+        using (EnterSession()) return CaptureUnderLock();
+    }
+
+    internal CloseResult TryDisconnect(long serial, string reason)
+    {
+        using (EnterSession())
+        {
+            if (_transportSerial != serial || !ReferenceEquals(LookupSession(SessionID), this))
+                return new CloseResult(CloseStatus.NotCurrent);
+            if (_responder == null) return new CloseResult(CloseStatus.AlreadyClosed);
+            var previous = _incarnation;
+            Disconnect(reason);
+            return new CloseResult(CloseStatus.Closed, _incarnation != previous);
+        }
+    }
+
     // All nested sends, resets and disconnects in a single hold share a buffer. Detach it
     // before releasing the monitor, so another thread can never take this call's callbacks.
     private SessionHold EnterSession() => new(this);
