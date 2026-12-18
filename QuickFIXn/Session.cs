@@ -19,7 +19,7 @@ namespace QuickFix;
 /// of 1 and ending when the session is reset. The Session could span many sequential
 /// connections (it cannot operate on multiple connections simultaneously).
 /// </summary>
-public class Session : IDisposable
+public partial class Session : IDisposable
 {
     private static readonly Dictionary<SessionID, Session> Sessions = new();
     private static readonly HashSet<string> AdminMsgTypes = ["0", "A", "1", "2", "3", "4", "5"];
@@ -300,6 +300,7 @@ public class Session : IDisposable
         ILogger logger = loggerFactory.CreateSessionLogger(sessId);
 
         _state = new SessionState(isInitiator, logger, heartBtInt, storeFactory.Create(sessId));
+        _incarnation = IdentifyStore(reset: false);
 
         // Configuration defaults.
         // Will be overridden by the SessionFactory with values in the user's configuration.
@@ -420,7 +421,7 @@ public class Session : IDisposable
         // RecordResentOutbound both take _sync reentrantly): without it, a Disconnect could
         // clear the history between the two and this call would re-add a stale seqnum into the
         // recycled sequence space.
-        lock (_sync)
+        using (EnterSession())
         {
             bool sent = SendRaw(message, 0);
             if (sent && !removeDupeFlag && message.Header.IsSetField(Fields.Tags.MsgSeqNum))
@@ -434,10 +435,13 @@ public class Session : IDisposable
     /// </summary>
     /// <param name="message"></param>
     /// <returns></returns>
-    public bool Send(string message)
+    public bool Send(string message) => SendFrame(message, null);
+
+    private bool SendFrame(string message, OutboundSendReport? report)
     {
-        lock (_sync)
+        using (EnterSession())
         {
+            if (report != null) report.Connection = CaptureUnderLock();
             OutboundSendJournalToken? token = _outboundSendJournal?.Prepare(SessionID, message);
             // FP Enhancement: 2026-09-17 — every path out of this method, exception included, must
             // reach exactly one RecordJournalOutcome. Prepare has already consumed a MsgSeqNum and
@@ -462,9 +466,14 @@ public class Session : IDisposable
                 // accordingly rather than relying solely on the reconciliation arm.
                 if (_responder is null)
                 {
-                    RecordJournalOutcome(token, transmitted: false);
+                    if (report != null)
+                    {
+                        report.Connection = null;
+                        report.Responder = ResponderResult.NoResponder;
+                    }
+                    RecordJournalOutcome(token, false, report);
                     outcomeRecorded = true;
-                    TapOutbound(message, transmitted: false);
+                    TapOutbound(message, transmitted: false, report);
                     return false;
                 }
 
@@ -484,7 +493,17 @@ public class Session : IDisposable
                 escapeDisposition = OutboundSendDisposition.Unknown;
                 try
                 {
-                    transmitted = _responder.Send(message);
+                    if (report != null)
+                    {
+                        // Application logging may have reentered the session before the write.
+                        if (_responder == null || report.Connection?.TransportSerial != _transportSerial
+                            || report.Connection.StoreIncarnation != _incarnation)
+                            report.Connection = CaptureUnderLock();
+                        report.TransportAttempted = _responder != null;
+                    }
+                    transmitted = _responder!.Send(message);
+                    if (report != null)
+                        report.Responder = transmitted ? ResponderResult.WroteLocally : ResponderResult.ReturnedFalse;
                 }
                 catch
                 {
@@ -493,7 +512,8 @@ public class Session : IDisposable
                     // prepared row stayed unresolved, stalling the journal's publishable prefix
                     // for this session. Record the uncertainty, then let the exception continue to
                     // the caller unchanged.
-                    RecordJournalOutcome(token, OutboundSendDisposition.Unknown);
+                    if (report != null) report.Responder = ResponderResult.Threw;
+                    RecordJournalOutcome(token, OutboundSendDisposition.Unknown, report);
                     outcomeRecorded = true;
                     throw;
                 }
@@ -503,16 +523,16 @@ public class Session : IDisposable
                 // early once it is no longer prepared, and the journal's pending slot is already
                 // removed, so nothing is written or captured twice. Setting it first would trade
                 // that harmless repeat for the very stall this block exists to prevent.
-                RecordJournalOutcome(token, transmitted);
+                RecordJournalOutcome(token, transmitted, report);
                 outcomeRecorded = true;
-                TapOutbound(message, transmitted);
+                TapOutbound(message, transmitted, report);
                 return transmitted;
             }
             finally
             {
                 if (!outcomeRecorded)
                 {
-                    RecordJournalOutcome(token, escapeDisposition);
+                    RecordJournalOutcome(token, escapeDisposition, report);
                     if (escapeDisposition == OutboundSendDisposition.NotTransmitted)
                     {
                         // The tap as well as the outcome. The engine's journal captures the frame
@@ -570,7 +590,7 @@ public class Session : IDisposable
     /// <param name="reason"></param>
     public void Disconnect(string reason)
     {
-        lock (_sync)
+        using (EnterSession())
         {
             // FP Enhancement: 2026-08-23 — stamp the reason unconditionally (adversarial
             // review, Low): previously it sat inside the ReceivedLogon/SentLogon guard, so a
@@ -612,7 +632,7 @@ public class Session : IDisposable
             ClearResentOutboundHistory();
             _state.LogoutReason = "";
             if (ResetOnDisconnect)
-                _state.Reset("ResetOnDisconnect");
+                ResetStore("ResetOnDisconnect");
             _state.ResetResendRange();
         }
     }
@@ -719,7 +739,7 @@ public class Session : IDisposable
     internal void NextFrom(IResponder reader, string msgStr)
     {
         bool connected;
-        lock (_sync)
+        using (EnterSession())
         {
             connected = IsConnectedTo(reader);
             if (connected)
@@ -823,7 +843,7 @@ public class Session : IDisposable
         }
     }
 
-    private void TapOutbound(string rawFrame, bool transmitted)
+    private void TapOutbound(string rawFrame, bool transmitted, OutboundSendReport? report = null)
     {
         if (_wireTap is null)
             return;
@@ -833,17 +853,19 @@ public class Session : IDisposable
         }
         catch (Exception e)
         {
-            Log.Log(LogLevel.Warning, "FIX wire-tap OnOutbound threw and was suppressed: {Error}", e.Message);
+            report?.RecordFault("WireTap", e);
+            try { Log.Log(LogLevel.Warning, "FIX wire-tap OnOutbound threw and was suppressed: {Error}", e.Message); }
+            catch (Exception logError) when (report != null) { report.RecordFault("Log", logError); }
         }
     }
 
     // FP Enhancement: 2026-09-01 — journal outcome failures are diagnostic only; the responder result wins.
-    private void RecordJournalOutcome(OutboundSendJournalToken? token, bool transmitted) =>
+    private void RecordJournalOutcome(OutboundSendJournalToken? token, bool transmitted, OutboundSendReport? report) =>
         RecordJournalOutcome(
             token,
-            transmitted ? OutboundSendDisposition.Transmitted : OutboundSendDisposition.NotTransmitted);
+            transmitted ? OutboundSendDisposition.Transmitted : OutboundSendDisposition.NotTransmitted, report);
 
-    private void RecordJournalOutcome(OutboundSendJournalToken? token, OutboundSendDisposition disposition)
+    private void RecordJournalOutcome(OutboundSendJournalToken? token, OutboundSendDisposition disposition, OutboundSendReport? report)
     {
         if (token is null)
             return;
@@ -856,7 +878,9 @@ public class Session : IDisposable
             // Suppression matters most on the Unknown path: that call runs inside a catch that
             // is about to rethrow the responder's exception, and letting the journal's failure
             // escape would replace the reason the send actually failed.
-            Log.Log(LogLevel.Warning, "Outbound send journal RecordOutcome threw and was suppressed: {Error}", e.Message);
+            report?.RecordFault("Journal", e);
+            try { Log.Log(LogLevel.Warning, "Outbound send journal RecordOutcome threw and was suppressed: {Error}", e.Message); }
+            catch (Exception logError) when (report != null) { report.RecordFault("Log", logError); }
         }
     }
 
@@ -1134,7 +1158,7 @@ public class Session : IDisposable
         }
 
         bool accepted;
-        lock (_sync)
+        using (EnterSession())
             accepted = AcceptLogon(logon, peerRequestsReset, resets);
 
         if (accepted && IsLoggedOn)
@@ -1252,7 +1276,12 @@ public class Session : IDisposable
                 }
 
                 List<string> messages = new List<string>();
-                _state.Get(begSeqNo, endSeqNo, messages);
+                StoreIncarnation originalStore;
+                using (EnterSession())
+                {
+                    originalStore = _incarnation;
+                    _state.Get(begSeqNo, endSeqNo, messages);
+                }
                 SeqNumType current = begSeqNo;
                 SeqNumType begin = 0;
                 bool stopped = false;
@@ -1280,20 +1309,34 @@ public class Session : IDisposable
                         InitializeResendFields(msg);
                         if(!ResendApproved(msg, SessionID))
                         {
+                            if (!IsAdminMessage(msg))
+                                ReportReplay(originalStore, msgSeqNum, ReplayDecision.RefusedByToApp, null);
                             continue;
                         }
 
                         // FP Enhancement: 2026-08-10 — retain the session lock across successful replay send and history recording so a lifecycle clear cannot be followed by a stale record.
                         // FP Enhancement: 2026-12-17 — stop once the connection that asked is dropped or the sequence is reset.
-                        lock (_sync)
+                        using (EnterSession())
                         {
                             stopped = _responder is null || !IsSequenceCurrent();
+                            bool observe = Application is IResendObserver && !IsAdminMessage(msg);
                             if (stopped)
+                            {
+                                if (observe) ReportReplay(originalStore, msgSeqNum, ReplayDecision.Stopped, null);
                                 break;
-                            if (begin != 0)
-                                GenerateSequenceReset(resendReq, begin, msgSeqNum);
-                            if (Send(msg.ConstructString()))
-                                RecordResentOutbound(msgSeqNum);
+                            }
+                            var attempt = observe ? new OutboundSendReport() : null;
+                            try
+                            {
+                                if (begin != 0)
+                                    GenerateSequenceReset(resendReq, begin, msgSeqNum);
+                                if (SendFrame(msg.ConstructString(), attempt))
+                                    RecordResentOutbound(msgSeqNum);
+                            }
+                            finally
+                            {
+                                if (observe) ReportReplay(originalStore, msgSeqNum, ReplayDecision.Approved, attempt);
+                            }
                         }
                         // FP Enhancement: 2026-06-08 — mirror the outbound LogExtended hook for replayed messages. The resend path sends via Send(string), bypassing SendRaw where LogExtended is invoked, so tracked resent application messages were missing from the extended XML/JSON audit stream. (LogExtended itself skips admin message types.)
                         LogExtended(msg, msg.Header.GetString(Tags.MsgType), isOutbound: true);
@@ -1370,7 +1413,7 @@ public class Session : IDisposable
 
             _state.IncrNextTargetMsgSeqNum();
             if (ResetOnLogout) {
-                _state.Reset("ResetOnLogout");
+                ResetStore("ResetOnLogout");
             }
         }
         else
@@ -1384,11 +1427,11 @@ public class Session : IDisposable
 
             _state.IncrNextTargetMsgSeqNum();
             if(ResetOnLogout)
-                _state.Reset("ResetOnLogout");
+                ResetStore("ResetOnLogout");
             else if (CmeEnhancedResend && logout.IsSetField(789) && logout.GetInt(789) == 1) {
                 // Reset, but preserve target seqnum
                 SeqNumType n = _state.NextTargetMsgSeqNum;
-                _state.Reset("Session reset because CME Logout has tag 789=1");
+                ResetStore("Session reset because CME Logout has tag 789=1");
                 NextTargetMsgSeqNum = n;
             }
         }
@@ -1504,7 +1547,7 @@ public class Session : IDisposable
     {
         // FP Enhancement: 2026-12-17 — under the lock, so that another thread cannot reset the sequence between the check
         // and what is done about it. The application is called without the lock.
-        lock (_sync)
+        using (EnterSession())
         {
             if (!IsSequenceCurrent() || !VerifyHeader(msg, checkTooHigh, checkTooLow))
                 return false;
@@ -1644,7 +1687,7 @@ public class Session : IDisposable
 
     private void IfSequenceIsCurrent(Action action)
     {
-        lock (_sync)
+        using (EnterSession())
         {
             if (IsSequenceCurrent())
                 action();
@@ -1694,7 +1737,7 @@ public class Session : IDisposable
     /// <summary>True while <paramref name="responder"/> is the connection this session uses.</summary>
     internal bool IsConnectedTo(IResponder responder)
     {
-        lock (_sync)
+        using (EnterSession())
             return ReferenceEquals(_responder, responder);
     }
 
@@ -1720,9 +1763,10 @@ public class Session : IDisposable
         if (!IsSessionTime)
             Reset("Out of SessionTime (Session.SetResponder)");
 
-        lock (_sync)
+        using (EnterSession())
         {
             _responder = responder;
+            _transportSerial = Interlocked.Increment(ref _nextTransportSerial);
             // FP Enhancement: 2026-08-16 — clear the previous incarnation's disconnect
             // reason on every fresh connection. SetResponder is the entry point both the
             // acceptor (SocketReader.OnMessageFound) and the initiator
@@ -1741,7 +1785,11 @@ public class Session : IDisposable
 
     public void Refresh()
     {
-        _state.Refresh();
+        using (EnterSession())
+        {
+            _state.Refresh();
+            _incarnation = IdentifyStore(reset: false);
+        }
     }
 
     /// <summary>
@@ -1756,10 +1804,10 @@ public class Session : IDisposable
         // FP Enhancement: 2026-08-23 — keep the informative reason in LastDisconnectReason
         // instead of collapsing every reset-driven teardown to a generic "Resetting...".
         // FP Enhancement: 2026-12-17 — under one lock, so a new connection cannot log on between the two and be reset.
-        lock (_sync)
+        using (EnterSession())
         {
             Disconnect($"Resetting: {loggedReason}");
-            _state.Reset(loggedReason);
+            ResetStore(loggedReason);
         }
     }
 
@@ -1975,7 +2023,7 @@ public class Session : IDisposable
         if (RefreshOnLogon)
             Refresh();
         if (ResetOnLogon)
-            _state.Reset("ResetOnLogon");
+            ResetStore("ResetOnLogon");
         if (ShouldSendReset())
             logon.SetField(new Fields.ResetSeqNumFlag(true));
 
@@ -2238,7 +2286,7 @@ public class Session : IDisposable
     // FP Enhancement: 2026-08-10 — serialize bounded FIFO history operations behind the session lock, then the history lock, so lifecycle clears cannot race resend recording.
     private void RecordResentOutbound(SeqNumType msgSeqNum)
     {
-        lock (_sync)
+        using (EnterSession())
         {
             lock (_resentOutboundHistorySync)
             {
@@ -2260,7 +2308,7 @@ public class Session : IDisposable
 
     private bool WasResentOutbound(SeqNumType msgSeqNum)
     {
-        lock (_sync)
+        using (EnterSession())
         {
             lock (_resentOutboundHistorySync)
                 return _resentOutboundHistory.Contains(msgSeqNum);
@@ -2269,7 +2317,7 @@ public class Session : IDisposable
 
     private void ClearResentOutboundHistory()
     {
-        lock (_sync)
+        using (EnterSession())
         {
             lock (_resentOutboundHistorySync)
             {
@@ -2291,7 +2339,7 @@ public class Session : IDisposable
         _resentTracker.Clear();
         try
         {
-            _state.Reset(loggedReason);
+            ResetStore(loggedReason);
         }
         finally
         {
@@ -2378,17 +2426,34 @@ public class Session : IDisposable
             DateTime.UtcNow, IsFix42OrAbove() ? TimeStampPrecision : TimeStampPrecision.Second ) );
     }
 
-    protected void Persist(Message message, string messageString)
-    {
-        if (PersistMessages)
-        {
-            SeqNumType msgSeqNum = message.Header.GetULong(Fields.Tags.MsgSeqNum);
-            if (!_state.SetAndIncrNextSenderMsgSeqNum(msgSeqNum, messageString))
-                throw new InvalidOperationException($"Message store rejected outbound sequence {msgSeqNum} for {SessionID}.");
-            return;
-        }
+    protected void Persist(Message message, string messageString) => PersistCore(message, messageString, null);
 
-        _state.IncrNextSenderMsgSeqNum();
+    private void PersistCore(Message message, string messageString, OutboundSendReport? report)
+    {
+        ulong before = report == null ? 0 : _state.NextSenderMsgSeqNum;
+        bool store = PersistMessages;
+        bool accepted = true;
+        try
+        {
+            if (store)
+                accepted = _state.SetAndIncrNextSenderMsgSeqNum(message.Header.GetULong(Tags.MsgSeqNum), messageString);
+            else
+                _state.IncrNextSenderMsgSeqNum();
+        }
+        catch (Exception) when (report != null)
+        {
+            report.SequenceConsumed = SequenceConsumption.Unknown;
+            report.Storage = store ? StorageResult.StoreThrew : StorageResult.NotPersisting;
+            throw;
+        }
+        if (report != null)
+        {
+            report.Storage = !store ? StorageResult.NotPersisting : accepted ? StorageResult.Stored : StorageResult.StoreRefused;
+            report.SequenceConsumed = SequenceConsumption.Unknown;
+            report.SequenceConsumed = _state.NextSenderMsgSeqNum != before ? SequenceConsumption.Yes : SequenceConsumption.No;
+        }
+        if (!accepted)
+            throw new InvalidOperationException($"Message store rejected outbound sequence {message.Header.GetULong(Tags.MsgSeqNum)} for {SessionID}.");
     }
 
     protected bool IsGoodTime(Message msg)
@@ -2495,23 +2560,34 @@ public class Session : IDisposable
     /// <param name="message"></param>
     /// <param name="seqNum">if non-zero, set this seqno in the message (else leave existing value alone)</param>
     /// <returns></returns>
-    protected bool SendRaw(Message message, SeqNumType seqNum = 0UL)
+    protected bool SendRaw(Message message, SeqNumType seqNum = 0UL) => SendCore(message, seqNum, null);
+
+    // Legacy callers propagate exceptions directly, preserving their original throw sites.
+    private bool SendCore(Message message, SeqNumType seqNum, OutboundSendReport? report)
     {
-        lock (_sync)
+        using (EnterSession())
         {
             string msgType = message.Header.GetString(Fields.Tags.MsgType);
 
             InitializeHeader(message, seqNum);
+            if (report != null) ObserveHeader(message, report);
 
             if (Message.IsAdminMsgType(msgType))
             {
                 try
                 {
                     Application.ToAdmin(message, SessionID);
+                    if (report != null) report.Application = ApplicationResult.Accepted;
                 }
                 catch (DoNotSend)
                 {
+                    if (report != null) report.Application = ApplicationResult.RefusedByToApp;
                     return false;
+                }
+                catch (Exception) when (report != null)
+                {
+                    report.Application = ApplicationResult.Threw;
+                    throw;
                 }
 
                 if (MsgType.LOGON.Equals(msgType) && !_state.ReceivedReset)
@@ -2523,6 +2599,7 @@ public class Session : IDisposable
                     {
                         ResetStateAndResendHistories("ResetSeqNumFlag");
                         message.Header.SetField(new Fields.MsgSeqNum(_state.NextSenderMsgSeqNum));
+                        if (report != null) ObserveHeader(message, report);
                     }
                     _state.SentReset = resetSeqNumFlag.Value;
                 }
@@ -2532,20 +2609,28 @@ public class Session : IDisposable
                 try
                 {
                     Application.ToApp(message, SessionID);
+                    if (report != null) report.Application = ApplicationResult.Accepted;
                 }
                 catch (DoNotSend)
                 {
+                    if (report != null) report.Application = ApplicationResult.RefusedByToApp;
                     return false;
+                }
+                catch (Exception) when (report != null)
+                {
+                    report.Application = ApplicationResult.Threw;
+                    throw;
                 }
             }
 
             string messageString = message.ConstructString();
             if (0UL == seqNum)
-                Persist(message, messageString);
+                PersistCore(message, messageString, report);
 
             // FP Enhancement: 2026-05-24 — mirror the incoming LogExtended hook for outbound messages so tracked sends are emitted via Log.OnIncomingAndOutgoing.
-            var result = Send(messageString);
-            LogExtended(message, msgType, isOutbound: true);
+            var result = SendFrame(messageString, report);
+            try { LogExtended(message, msgType, isOutbound: true); }
+            catch (Exception ex) when (report != null) { report.RecordFault("LogExtended", ex); }
             return result;
         }
     }

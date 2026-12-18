@@ -444,7 +444,10 @@ public class SessionState : IDisposable
     /// Reset the MessageStore
     /// </summary>
     /// <param name="reason">this is for the log statement</param>
-    public void Reset(string reason)
+    public void Reset(string reason) => Reset(reason, null);
+
+    // FP Enhancement: 2026-12-18 - Record the completed reset even if logging then fails.
+    internal void Reset(string reason, Action<string>? onReset)
     {
         lock (_sync)
         {
@@ -453,6 +456,7 @@ public class SessionState : IDisposable
             ClearQueue();
             ResetResendRange();
             MessageStore.Reset();
+            onReset?.Invoke(reason);
             Log.Log(LogLevel.Information, "Session reset: {Reason}", reason);
         }
     }

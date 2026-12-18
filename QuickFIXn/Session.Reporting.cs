@@ -1,0 +1,151 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Microsoft.Extensions.Logging;
+using QuickFix.Fields;
+using QuickFix.Store;
+
+namespace QuickFix;
+
+// FP Enhancement: 2026-12-18 - Observe resets and sends at the session's existing serialization points.
+public partial class Session
+{
+    private static long _nextTransportSerial;
+    private long _transportSerial;
+    private StoreIncarnation _incarnation;
+    private long _observerFaults;
+    private List<Action>? _notifications;
+
+    public long ObserverFaultCount => Interlocked.Read(ref _observerFaults);
+
+    public StoreIncarnation StoreIncarnation
+    {
+        get { using (EnterSession()) return _incarnation; }
+    }
+
+    // A preserving reopen reads the same creation stamp. Keep the adjusted value too, so a
+    // clock rollback or two resets in one tick cannot reuse an earlier number space.
+    private sealed record StoreStamp(long? Creation, StoreIncarnation Value, WeakReference<IMessageStore> Store);
+    private static readonly Dictionary<string, StoreStamp> StoreStamps = new();
+
+    private StoreIncarnation IdentifyStore(bool reset)
+    {
+        long? creation;
+        try { creation = _state.CreationTime?.Ticks; }
+        catch (Exception) { creation = null; } // An optional observation must not break a legacy send.
+        if (MessageStore is FileStore && creation.HasValue)
+            creation -= creation.Value % 10; // UtcDateTimeSerializer writes six fractional digits.
+
+        string key = SessionID.ToString();
+        lock (StoreStamps)
+        {
+            StoreStamps.TryGetValue(key, out var previous);
+            if (!reset && previous != null && previous.Creation == creation)
+            {
+                if (previous.Store.TryGetTarget(out var store) && ReferenceEquals(store, MessageStore))
+                    return previous.Value;
+                if (creation.HasValue && MessageStore is not MemoryStore)
+                    return previous.Value;
+            }
+            long ticks = Math.Max(creation ?? 0, (previous?.Value.Ticks ?? 0) + 1);
+            var next = new StoreIncarnation(ticks);
+            StoreStamps[key] = new StoreStamp(creation, next, new WeakReference<IMessageStore>(MessageStore));
+            return next;
+        }
+    }
+
+    private void ResetStore(string cause)
+    {
+        using (EnterSession())
+            _state.Reset(cause, StoreReset);
+    }
+
+    private void StoreReset(string cause)
+    {
+        var previous = _incarnation;
+        var next = _incarnation = IdentifyStore(reset: true);
+        if (Application is IStoreLifecycleObserver observer)
+            EnqueueObserver(() => observer.OnStoreReset(SessionID, previous, next, cause));
+    }
+
+    private ConnectionToken? CaptureUnderLock() => _responder == null ? null :
+        new ConnectionToken(this, _transportSerial, _incarnation, _state.Resets);
+
+    // All nested sends, resets and disconnects in a single hold share a buffer. Detach it
+    // before releasing the monitor, so another thread can never take this call's callbacks.
+    private SessionHold EnterSession() => new(this);
+
+    private readonly ref struct SessionHold
+    {
+        private readonly Session _session;
+        private readonly bool _outer;
+
+        internal SessionHold(Session session)
+        {
+            _session = session;
+            _outer = !Monitor.IsEntered(session._sync);
+            Monitor.Enter(session._sync);
+        }
+
+        public void Dispose()
+        {
+            var callbacks = _outer ? _session._notifications : null;
+            if (callbacks != null) _session._notifications = null;
+            Monitor.Exit(_session._sync);
+            if (callbacks != null)
+                foreach (var callback in callbacks) _session.NotifyObserver(callback);
+        }
+    }
+
+    private void EnqueueObserver(Action callback) => (_notifications ??= []).Add(callback);
+
+    private void NotifyObserver(Action callback)
+    {
+        try { callback(); }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _observerFaults);
+            try { Log.LogWarning(ex, "Session observer failed for {SessionID}", SessionID); }
+            catch (Exception) { /* The original FIX outcome takes precedence over diagnostics. */ }
+        }
+    }
+
+    private void ReportReplay(StoreIncarnation incarnation, ulong number, ReplayDecision decision, OutboundSendReport? attempt)
+    {
+        if (Application is not IResendObserver observer) return;
+        var report = new ReplayReport(incarnation, number, decision,
+            attempt?.Responder ?? ResponderResult.NotReached, attempt?.Connection);
+        using (EnterSession())
+            EnqueueObserver(() => observer.OnResent(SessionID, report));
+    }
+
+    /// <summary>Returns the facts observed during one send, including any failure.</summary>
+    public OutboundSendReport SendWithReport(Message message, bool removeDupeFlag = true, bool removeOriginalSendingTime = true)
+    {
+        if (removeDupeFlag) message.Header.RemoveField(Tags.PossDupFlag);
+        if (removeOriginalSendingTime) message.Header.RemoveField(Tags.OrigSendingTime);
+        using (EnterSession())
+        {
+            var report = new OutboundSendReport();
+            try
+            {
+                if (SendCore(message, 0, report) && !removeDupeFlag && message.Header.IsSetField(Tags.MsgSeqNum))
+                    RecordResentOutbound(message.Header.GetULong(Tags.MsgSeqNum));
+            }
+            catch (Exception ex)
+            {
+                report.Failure = ex;
+            }
+            return report;
+        }
+    }
+
+    private void ObserveHeader(Message message, OutboundSendReport report)
+    {
+        report.MsgSeqNum = message.Header.GetULong(Tags.MsgSeqNum);
+        report.StoreIncarnation = _incarnation;
+        report.SequenceEpoch = _state.Resets;
+        report.LoggedOn = IsLoggedOn;
+        report.ResetPolicyObserved = new(ResetOnLogon, ResetOnLogout, ResetOnDisconnect);
+    }
+}
