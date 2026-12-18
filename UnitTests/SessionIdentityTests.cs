@@ -12,8 +12,10 @@ using QuickFix.Store;
 namespace UnitTests;
 
 [TestFixture]
-public class SessionIdentityTests
+public class SessionIdentityTests : ReportSessionFixture
 {
+    public interface IReportingApp : IApplication, IStoreLifecycleObserver, IResendObserver { }
+
     internal static bool UnderLock(Session session) => Monitor.IsEntered(
         typeof(Session).GetField("_sync", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session)!);
 
@@ -23,14 +25,14 @@ public class SessionIdentityTests
         var store = Substitute.For<IMessageStore>();
         store.CreationTime.Returns(new MemoryStore().CreationTime);
         var app = Substitute.For<IApplication>();
-        using var session = new ReportSession(app, store);
+        var session = Track(new ReportSession(app, store));
         var first = session.StoreIncarnation;
         session.Reset("first");
         var second = session.StoreIncarnation;
         session.Reset("second");
         second.Ticks.Should().Be(first.Ticks + 1);
         session.StoreIncarnation.Ticks.Should().Be(second.Ticks + 1);
-        using var replacement = new ReportSession(app, store, id: session.SessionID);
+        var replacement = Track(new ReportSession(app, store, id: session.SessionID));
         replacement.StoreIncarnation.Should().Be(session.StoreIncarnation);
     }
 
@@ -63,13 +65,13 @@ public class SessionIdentityTests
     [TestCase("ResetOnDisconnect")]
     public void ResetObserverRunsOnceOutsideEvenNestedLocksAndCannotChangeOutcome(string cause)
     {
-        var app = Substitute.For<IApplication, IStoreLifecycleObserver>();
+        var app = Substitute.For<IReportingApp>();
         var responder = Substitute.For<IResponder>();
         responder.Send(Arg.Any<string>()).Returns(true);
-        using var session = new ReportSession(app, responder: responder);
+        var session = Track(new ReportSession(app, responder: responder));
         var previous = session.StoreIncarnation;
         var events = new List<(StoreIncarnation, StoreIncarnation, string, bool)>();
-        ((IStoreLifecycleObserver)app).When(x => x.OnStoreReset(session.SessionID, Arg.Any<StoreIncarnation>(),
+        app.When(x => x.OnStoreReset(session.SessionID, Arg.Any<StoreIncarnation>(),
             Arg.Any<StoreIncarnation>(), Arg.Any<string>())).Do(c =>
         {
             events.Add((c.ArgAt<StoreIncarnation>(1), c.ArgAt<StoreIncarnation>(2), c.Arg<string>(), UnderLock(session)));
@@ -88,22 +90,23 @@ public class SessionIdentityTests
     }
 
     [TestCase(ReplayDecision.Approved, ResponderResult.WroteLocally)]
+    [TestCase(ReplayDecision.ApplicationThrew, ResponderResult.NotReached)]
     [TestCase(ReplayDecision.Approved, ResponderResult.ReturnedFalse)]
     [TestCase(ReplayDecision.Approved, ResponderResult.Threw)]
     [TestCase(ReplayDecision.RefusedByToApp, ResponderResult.NotReached)]
     [TestCase(ReplayDecision.Stopped, ResponderResult.NotReached)]
     public void ReplayUsesTheStoreReadBeforeApprovalAndReportsOnlyItsOwnAttempt(ReplayDecision decision, ResponderResult expected)
     {
-        var app = Substitute.For<IApplication, IResendObserver>();
+        var app = Substitute.For<IReportingApp>();
         var responder = Substitute.For<IResponder>();
         responder.Send(Arg.Any<string>()).Returns(true);
-        using var session = new ReportSession(app, responder: responder);
+        var session = Track(new ReportSession(app, responder: responder));
         session.Connect(responder);
         var original = session.SendWithReport(new QuickFix.FIX42.NewOrderSingle());
         original.MsgSeqNum.Should().Be(2);
         var reports = new List<ReplayReport>();
         bool locked = false;
-        ((IResendObserver)app).When(x => x.OnResent(session.SessionID, Arg.Any<ReplayReport>())).Do(c =>
+        app.When(x => x.OnResent(session.SessionID, Arg.Any<ReplayReport>())).Do(c =>
         {
             locked = UnderLock(session);
             reports.Add(c.Arg<ReplayReport>());
@@ -111,6 +114,8 @@ public class SessionIdentityTests
         });
         app.When(x => x.ToApp(Arg.Any<Message>(), session.SessionID)).Do(_ =>
         {
+            if (decision == ReplayDecision.ApplicationThrew)
+                throw new InvalidOperationException("application error");
             if (decision == ReplayDecision.RefusedByToApp) throw new DoNotSend();
             if (decision == ReplayDecision.Stopped) session.Reset("mid replay");
         });

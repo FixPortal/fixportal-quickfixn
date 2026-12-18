@@ -9,7 +9,25 @@ using QuickFix.Store;
 
 namespace UnitTests;
 
-internal class ReportSession : Session
+public abstract class ReportSessionFixture
+{
+    private readonly System.Collections.Generic.Stack<ReportSession> _sessions = new();
+
+    // The substitutes retain callbacks until the test ends. Keep their sessions alive until teardown.
+    private protected ReportSession Track(ReportSession session)
+    {
+        _sessions.Push(session);
+        return session;
+    }
+
+    [TearDown]
+    public void DisposeSessions()
+    {
+        while (_sessions.TryPop(out var session)) session.Dispose();
+    }
+}
+
+internal sealed class ReportSession : Session
 {
     private static SessionSchedule Schedule()
     {
@@ -57,7 +75,7 @@ internal class ReportSession : Session
 }
 
 [TestFixture]
-public class SessionSendReportTests
+public class SessionSendReportTests : ReportSessionFixture
 {
     [Test]
     public void RefusingStoreCanConsumeTheNumberWithoutWritingToTheResponder()
@@ -70,7 +88,7 @@ public class SessionSendReportTests
             store.NextSenderMsgSeqNum++;
             return false;
         });
-        using var session = new ReportSession(Substitute.For<IApplication>(), store, Substitute.For<IResponder>());
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), store, Substitute.For<IResponder>()));
         var report = session.SendWithReport(new QuickFix.FIX42.NewOrderSingle());
         report.MsgSeqNum.Should().Be(7);
         report.SequenceConsumed.Should().Be(SequenceConsumption.Yes);
@@ -87,8 +105,8 @@ public class SessionSendReportTests
         store.CreationTime.Returns(new MemoryStore().CreationTime);
         store.NextSenderMsgSeqNum = 1;
         var fault = new System.IO.IOException();
-        store.SetAndIncrNextSenderMsgSeqNum(1, Arg.Any<string>()).Returns<bool>(_ => throw fault);
-        using var session = new ReportSession(Substitute.For<IApplication>(), store);
+        store.SetAndIncrNextSenderMsgSeqNum(1, Arg.Any<string>()).Returns(_ => throw fault);
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), store));
         var report = session.SendWithReport(new QuickFix.FIX42.NewOrderSingle());
         report.Failure.Should().BeSameAs(fault);
         report.Storage.Should().Be(StorageResult.StoreThrew);
@@ -103,7 +121,7 @@ public class SessionSendReportTests
         var app = Substitute.For<IApplication>();
         Exception fault = refuses ? new DoNotSend() : new InvalidOperationException();
         app.When(x => x.ToApp(Arg.Any<Message>(), Arg.Any<SessionID>())).Do(_ => throw fault);
-        using var session = new ReportSession(app);
+        var session = Track(new ReportSession(app));
         var report = session.SendWithReport(new QuickFix.FIX42.NewOrderSingle());
         report.Application.Should().Be(refuses ? ApplicationResult.RefusedByToApp : ApplicationResult.Threw);
         report.SequenceConsumed.Should().Be(SequenceConsumption.No);
@@ -152,7 +170,7 @@ public class SessionSendReportTests
         var logFault = new System.IO.IOException();
         log.When(x => x.OnIncomingAndOutgoing(Arg.Any<(int, string, string, string)>())).Do(_ => throw logFault);
         var responder = Substitute.For<IResponder>();
-        using var session = new ReportSession(Substitute.For<IApplication>(), responder: responder, journal: journal, log: logs);
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), responder: responder, journal: journal, log: logs));
         var order = new QuickFix.FIX42.NewOrderSingle();
         responder.Send(Arg.Any<string>()).Returns(_ =>
         {
@@ -172,7 +190,7 @@ public class SessionSendReportTests
     {
         var responder = Substitute.For<IResponder>();
         responder.Send(Arg.Any<string>()).Returns(true);
-        using var session = new ReportSession(Substitute.For<IApplication>(), responder: responder);
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), responder: responder));
         var order = new QuickFix.FIX42.NewOrderSingle();
         order.Header.SetField(new PossDupFlag(true));
         order.Header.SetField(new OrigSendingTime(new DateTime(2026, 1, 2)));
@@ -196,7 +214,7 @@ public class SessionSendReportTests
         var responder = Substitute.For<IResponder>();
         static bool FailWrite() => throw new System.IO.IOException();
         responder.Send(Arg.Any<string>()).Returns(_ => FailWrite());
-        using var session = new ReportSession(Substitute.For<IApplication>(), responder: responder, journal: journal);
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), responder: responder, journal: journal));
         Action send = () => Session.SendToTarget(new QuickFix.FIX42.NewOrderSingle(), session.SessionID);
         send.Should().Throw<System.IO.IOException>().Which.StackTrace.Should().Contain(nameof(FailWrite));
         journal.Received(1).RecordOutcome(new OutboundSendJournalToken("test"), OutboundSendDisposition.Unknown);
@@ -209,7 +227,7 @@ public class SessionSendReportTests
         var app = Substitute.For<IApplication, IApplicationMessageRejection>();
         var responder = Substitute.For<IResponder>();
         responder.Send(Arg.Any<string>()).Returns(true);
-        using var session = new ReportSession(app, responder: responder);
+        var session = Track(new ReportSession(app, responder: responder));
         session.Connect(responder);
         var order = new QuickFix.FIX42.NewOrderSingle();
         order.Header.SetField(new PossDupFlag(true));
@@ -222,12 +240,48 @@ public class SessionSendReportTests
     }
 
     [Test]
+    public void ToAppResetCannotPersistAnOldNumberInTheNewStore()
+    {
+        var app = Substitute.For<IApplication>();
+        var session = Track(new ReportSession(app));
+        session.NextSenderMsgSeqNum = 2;
+        var original = session.StoreIncarnation;
+        app.When(x => x.ToApp(Arg.Any<Message>(), session.SessionID)).Do(_ => session.Reset("during send"));
+        var report = session.SendWithReport(new QuickFix.FIX42.NewOrderSingle());
+        report.StoreIncarnation.Should().Be(original);
+        session.StoreIncarnation.Should().NotBe(original);
+        report.Storage.Should().Be(StorageResult.NotReached);
+        report.SequenceConsumed.Should().Be(SequenceConsumption.No);
+        report.Failure.Should().BeOfType<InvalidOperationException>();
+        session.NextSenderMsgSeqNum.Should().Be(1);
+    }
+
+    [Test]
+    public void LoggerDisconnectBeforeAWriteDoesNotReportAnAttempt()
+    {
+        var journal = Substitute.For<IOutboundSendJournal>();
+        journal.Prepare(Arg.Any<SessionID>(), Arg.Any<string>()).Returns(new OutboundSendJournalToken("test"));
+        var responder = Substitute.For<IResponder>();
+        var log = Substitute.For<ILog>();
+        var logs = Substitute.For<ILogFactory>();
+        logs.Create(Arg.Any<SessionID>()).Returns(log);
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), responder: responder, log: logs, journal: journal));
+        log.When(x => x.OnOutgoing(Arg.Any<string>())).Do(_ => session.Disconnect("stopped"));
+        var report = session.SendWithReport(new QuickFix.FIX42.NewOrderSingle());
+        report.TransportAttempted.Should().BeFalse();
+        report.Connection.Should().BeNull();
+        report.Responder.Should().Be(ResponderResult.NoResponder);
+        journal.Received(1).RecordOutcome(new OutboundSendJournalToken("test"), OutboundSendDisposition.NotTransmitted);
+        responder.DidNotReceive().Send(Arg.Any<string>());
+    }
+
+    [Test]
     public void JournalPrepareFailureConsumesSequenceButNeverReachesTransport()
     {
         var journal = Substitute.For<IOutboundSendJournal>();
         var fault = new System.IO.IOException();
-        journal.Prepare(Arg.Any<SessionID>(), Arg.Any<string>()).Returns<OutboundSendJournalToken>(_ => throw fault);
-        using var session = new ReportSession(Substitute.For<IApplication>(), responder: Substitute.For<IResponder>(), journal: journal);
+        journal.Prepare(Arg.Any<SessionID>(), Arg.Any<string>()).Returns(_ => throw fault);
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), responder: Substitute.For<IResponder>(), journal: journal));
         var report = session.SendWithReport(new QuickFix.FIX42.NewOrderSingle());
         report.Failure.Should().BeSameAs(fault);
         report.SequenceConsumed.Should().Be(SequenceConsumption.Yes);
@@ -241,17 +295,17 @@ public class SessionSendReportTests
     public void LegacyAdminRefusalPrecedesTheLogonReset()
     {
         var app = Substitute.For<IApplication>();
-        var refuse = true;
+        int attempts = 0;
         app.When(x => x.ToAdmin(Arg.Any<Message>(), Arg.Any<SessionID>())).Do(_ =>
         {
-            if (refuse) throw new DoNotSend();
+            if (++attempts == 1) throw new DoNotSend();
         });
-        using var session = new ReportSession(app) { NextSenderMsgSeqNum = 17 };
+        var session = Track(new ReportSession(app));
+        session.NextSenderMsgSeqNum = 17;
         var logon = new QuickFix.FIX42.Logon(new EncryptMethod(0), new HeartBtInt(30));
         logon.SetField(new ResetSeqNumFlag(true));
         session.Send(logon).Should().BeFalse();
         session.NextSenderMsgSeqNum.Should().Be(17);
-        refuse = false;
         session.Send(logon).Should().BeFalse();
         logon.Header.GetULong(Tags.MsgSeqNum).Should().Be(1);
         session.NextSenderMsgSeqNum.Should().Be(2);

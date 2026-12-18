@@ -10,7 +10,7 @@ using UnitTests.SessionTestSupport;
 namespace UnitTests;
 
 [TestFixture]
-public class AdmissionRejectTests
+public class AdmissionRejectTests : ReportSessionFixture
 {
     private sealed class RejectingApp : IApplication, IAdmissionRejectObserver
     {
@@ -50,7 +50,7 @@ public class AdmissionRejectTests
     {
         var app = new RejectingApp { Refusal = new() { BusinessRejectReason = reason, BusinessRejectRefId = id } };
         var responder = new MockResponder();
-        using var session = new ReportSession(app, responder: responder);
+        var session = Track(new ReportSession(app, responder: responder));
         session.Connect(responder);
         session.NextFrom(responder, session.Frame(new QuickFix.FIX42.NewOrderSingle(), 2));
         session.NextTargetMsgSeqNum.Should().Be(3);
@@ -81,16 +81,16 @@ public class AdmissionRejectTests
         var real = new DefaultMessageFactory();
         factory.Create(Arg.Any<string>(), Arg.Any<ApplVerID>(), Arg.Any<string>())
             .Returns(c => real.Create(c.ArgAt<string>(0), c.Arg<ApplVerID>(), c.ArgAt<string>(2)));
-        bool fail = true;
+        int builds = 0;
         factory.Create(Arg.Any<string>(), Arg.Any<string>()).Returns(c =>
         {
-            if (fail && c.ArgAt<string>(1) == MsgType.BUSINESS_MESSAGE_REJECT)
+            if (c.ArgAt<string>(1) == MsgType.BUSINESS_MESSAGE_REJECT && ++builds == 1)
                 throw new InvalidOperationException("could not build");
             return real.Create(c.ArgAt<string>(0), c.ArgAt<string>(1));
         });
         var app = new RejectingApp();
         var responder = new MockResponder();
-        using var session = new ReportSession(app, responder: responder, messages: factory);
+        var session = Track(new ReportSession(app, responder: responder, messages: factory));
         session.Connect(responder);
         session.NextFrom(responder, session.Frame(new QuickFix.FIX42.NewOrderSingle(), 2));
         session.NextTargetMsgSeqNum.Should().Be(2);
@@ -99,7 +99,6 @@ public class AdmissionRejectTests
         failed.Report.Should().BeNull();
         session.NextFrom(responder, session.Frame(new QuickFix.FIX42.NewOrderSingle(), 3));
         responder.MsgLookup[MsgType.RESEND_REQUEST].Should().ContainSingle().Which.GetULong(Tags.BeginSeqNo).Should().Be(2);
-        fail = false;
         var replay = new QuickFix.FIX42.NewOrderSingle();
         replay.Header.SetField(new PossDupFlag(true));
         replay.Header.SetField(new OrigSendingTime(new DateTime(2026, 12, 18, 9, 59, 0, DateTimeKind.Utc)));
@@ -112,14 +111,45 @@ public class AdmissionRejectTests
     }
 
     [Test]
+    public void DurableTargetIncrementThatThrowsIsConsumedWithoutSendingTheReject()
+    {
+        string path = System.IO.Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var id = new SessionID("FIX.4.2", "DURABLE", "PEER");
+            var app = new RejectingApp();
+            var responder = new MockResponder();
+            using var store = new QuickFix.Store.FileStore(path, id);
+            using var session = new ReportSession(app, store, responder, id: id);
+            session.Connect(responder);
+            var failure = new System.IO.IOException();
+            store.AfterDurableWrite = () => throw failure;
+            session.NextFrom(responder, session.Frame(new QuickFix.FIX42.NewOrderSingle(), 2));
+            store.AfterDurableWrite = null;
+            session.NextTargetMsgSeqNum.Should().Be(3);
+            session.NextSenderMsgSeqNum.Should().Be(2);
+            var result = app.Events.Should().ContainSingle().Which.Result;
+            result.Status.Should().Be(AdmissionRejectStatus.Consumed);
+            result.Report!.Failure.Should().BeSameAs(failure);
+            result.Report.TransportAttempted.Should().BeFalse();
+            result.Report.Storage.Should().Be(StorageResult.NotReached);
+            responder.GetCount(MsgType.BUSINESS_MESSAGE_REJECT).Should().Be(0);
+        }
+        finally
+        {
+            System.IO.Directory.Delete(path, true);
+        }
+    }
+
+    [Test]
     public void ThrowAfterTheIncrementRetainsTheConsumedNumberAndTheSendReport()
     {
         var app = new RejectingApp();
         var responder = Substitute.For<IResponder>();
         responder.Send(Arg.Any<string>()).Returns(true);
-        using var session = new ReportSession(app, responder: responder);
+        var session = Track(new ReportSession(app, responder: responder));
         session.Connect(responder);
-        responder.Send(Arg.Any<string>()).Returns<bool>(_ => throw new System.IO.IOException());
+        responder.Send(Arg.Any<string>()).Returns(_ => throw new System.IO.IOException());
         session.Next(session.Frame(new QuickFix.FIX42.NewOrderSingle(), 2));
         session.NextTargetMsgSeqNum.Should().Be(3);
         var observed = app.Events.Should().ContainSingle().Which;
@@ -134,7 +164,7 @@ public class AdmissionRejectTests
     {
         var app = new RejectingApp();
         var responder = new MockResponder();
-        using var session = new ReportSession(app, responder: responder);
+        var session = Track(new ReportSession(app, responder: responder));
         session.Connect(responder);
         var arrival = session.CaptureConnection()!;
         app.BeforeThrow = () => session.Reset("during admission");

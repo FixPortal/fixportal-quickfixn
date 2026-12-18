@@ -10,7 +10,7 @@ using QuickFix.Fields;
 namespace UnitTests;
 
 [TestFixture]
-public class ConnectionTokenTests
+public class ConnectionTokenTests : ReportSessionFixture
 {
     [Test]
     public void LiveAndQueuedFramesShareTheReaderScopeAndRestoreItOnThrow()
@@ -18,7 +18,7 @@ public class ConnectionTokenTests
         var app = Substitute.For<IApplication>();
         var responder = Substitute.For<IResponder>();
         responder.Send(Arg.Any<string>()).Returns(true);
-        using var session = new ReportSession(app, responder: responder);
+        var session = Track(new ReportSession(app, responder: responder));
         var arrivals = new List<(ulong, ConnectionToken?)>();
         app.When(x => x.FromApp(Arg.Any<Message>(), session.SessionID)).Do(c =>
         {
@@ -49,9 +49,9 @@ public class ConnectionTokenTests
         var app = Substitute.For<IApplication>();
         var responder = Substitute.For<IResponder>();
         responder.Send(Arg.Any<string>()).Returns(true);
-        using var live = new ReportSession(app, responder: responder);
-        using var synthetic = new ReportSession(app, responder: responder);
-        using var initiator = new ReportSession(app, responder: responder, initiator: true);
+        var live = Track(new ReportSession(app, responder: responder));
+        var synthetic = Track(new ReportSession(app, responder: responder));
+        var initiator = Track(new ReportSession(app, responder: responder, initiator: true));
         live.Connect(responder);
         synthetic.Connect(responder);
         var seen = new List<ConnectionToken?>();
@@ -98,7 +98,7 @@ public class ConnectionTokenTests
     {
         var first = Substitute.For<IResponder>();
         var next = Substitute.For<IResponder>();
-        using var session = new ReportSession(Substitute.For<IApplication>(), responder: first);
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), responder: first));
         var old = session.CaptureConnection()!;
         session.SetResponder(next);
         var report = session.SendWithReport(new QuickFix.FIX42.NewOrderSingle());
@@ -112,13 +112,30 @@ public class ConnectionTokenTests
     }
 
     [Test]
+    public void ReentrantReplacementWhileClosingIsNeitherClearedNorReset()
+    {
+        var first = Substitute.For<IResponder>();
+        var replacement = Substitute.For<IResponder>();
+        var session = Track(new ReportSession(Substitute.For<IApplication>(), responder: first));
+        session.ResetOnDisconnect = true;
+        var old = session.CaptureConnection()!;
+        first.When(x => x.Disconnect()).Do(_ => session.SetResponder(replacement));
+        var closed = old.TryDisconnect("expired");
+        closed.Status.Should().Be(CloseStatus.Closed);
+        closed.StoreResetApplied.Should().BeFalse();
+        session.StoreIncarnation.Should().Be(old.StoreIncarnation);
+        session.CaptureConnection()!.TransportSerial.Should().BeGreaterThan(old.TransportSerial);
+        replacement.DidNotReceive().Disconnect();
+    }
+
+    [Test]
     public void ReplacementSessionHasANewerSerialAndRejectsTheOldToken()
     {
         var responder = Substitute.For<IResponder>();
         var app = Substitute.For<IApplication>();
-        using var old = new ReportSession(app, responder: responder);
+        var old = Track(new ReportSession(app, responder: responder));
         var token = old.CaptureConnection()!;
-        using var replacement = new ReportSession(app, responder: responder, id: old.SessionID);
+        var replacement = Track(new ReportSession(app, responder: responder, id: old.SessionID));
         replacement.CaptureConnection()!.TransportSerial.Should().BeGreaterThan(token.TransportSerial);
         token.TryDisconnect("stale").Status.Should().Be(CloseStatus.NotCurrent);
         responder.DidNotReceive().Disconnect();

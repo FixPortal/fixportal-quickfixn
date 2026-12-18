@@ -16,6 +16,9 @@ public partial class Session
     private long _observerFaults;
     private List<Action>? _notifications;
 
+    // Optional observer interfaces are supplied by applications outside the engine assembly.
+    private T? Observer<T>() where T : class => Application as T;
+
     public long ObserverFaultCount => Interlocked.Read(ref _observerFaults);
 
     public StoreIncarnation StoreIncarnation
@@ -64,7 +67,7 @@ public partial class Session
     {
         var previous = _incarnation;
         var next = _incarnation = IdentifyStore(reset: true);
-        if (Application is IStoreLifecycleObserver observer)
+        if (Observer<IStoreLifecycleObserver>() is { } observer)
             EnqueueObserver(() => observer.OnStoreReset(SessionID, previous, next, cause));
     }
 
@@ -84,8 +87,8 @@ public partial class Session
                 return new CloseResult(CloseStatus.NotCurrent);
             if (_responder == null) return new CloseResult(CloseStatus.AlreadyClosed);
             var previous = _incarnation;
-            Disconnect(reason);
-            return new CloseResult(CloseStatus.Closed, _incarnation != previous);
+            var status = DisconnectCore(reason, serial);
+            return new CloseResult(status, _incarnation != previous);
         }
     }
 
@@ -128,9 +131,9 @@ public partial class Session
         }
     }
 
-    private void ReportReplay(StoreIncarnation incarnation, ulong number, ReplayDecision decision, OutboundSendReport? attempt)
+    private void ReportReplay(IResendObserver observer, StoreIncarnation incarnation, ulong number,
+        ReplayDecision decision, OutboundSendReport? attempt)
     {
-        if (Application is not IResendObserver observer) return;
         var report = new ReplayReport(incarnation, number, decision,
             attempt?.Responder ?? ResponderResult.NotReached, attempt?.Connection);
         using (EnterSession())
@@ -193,8 +196,18 @@ public partial class Session
 
                     // A custom factory may have reentered the session during construction.
                     if (!IsSequenceCurrent()) return;
-                    _state.IncrNextTargetMsgSeqNum();
                     var report = new OutboundSendReport();
+                    ulong before = _state.NextTargetMsgSeqNum;
+                    try { _state.IncrNextTargetMsgSeqNum(); }
+                    catch (Exception failure)
+                    {
+                        // FileStore can fail after advancing the target, even after the durable write.
+                        if (_state.NextTargetMsgSeqNum == before) throw;
+                        ObserveHeader(reject, report);
+                        report.Failure = failure;
+                        result = new AdmissionRejectResult(AdmissionRejectStatus.Consumed, report, failure);
+                        return;
+                    }
                     result = new AdmissionRejectResult(AdmissionRejectStatus.Consumed, report);
                     try { SendCore(reject, 0, report); }
                     catch (Exception failure) { report.Failure = failure; }
@@ -204,7 +217,7 @@ public partial class Session
             {
                 result = new AdmissionRejectResult(AdmissionRejectStatus.NotConsumed, Failure: failure);
             }
-            if (Application is IAdmissionRejectObserver observer)
+            if (Observer<IAdmissionRejectObserver>() is { } observer)
                 EnqueueObserver(() => observer.OnAdmissionReject(SessionID, arrival, number, result));
         }
     }
