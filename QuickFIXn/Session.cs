@@ -468,7 +468,7 @@ public partial class Session : IDisposable
                 // (when _responder is null or Send returns false). The transmitted flag tells the
                 // engine adapter whether the frame reached the wire, so it can mark the capture row
                 // accordingly rather than relying solely on the reconciliation arm.
-                if (_responder is null)
+                bool NoResponder()
                 {
                     if (report != null)
                     {
@@ -480,6 +480,8 @@ public partial class Session : IDisposable
                     TapOutbound(message, transmitted: false, report);
                     return false;
                 }
+                if (_responder is null)
+                    return NoResponder();
 
                 if (Log.IsEnabled(MessagesLogLevel))
                 {
@@ -493,18 +495,19 @@ public partial class Session : IDisposable
                     }
                 }
 
+                // Outgoing logging can synchronously close or replace the connection.
+                if (report != null)
+                {
+                    if (_responder == null) return NoResponder();
+                    if (report.Connection?.TransportSerial != _transportSerial
+                        || report.Connection.StoreIncarnation != _incarnation)
+                        report.Connection = CaptureUnderLock();
+                }
                 bool transmitted;
                 escapeDisposition = OutboundSendDisposition.Unknown;
                 try
                 {
-                    if (report != null)
-                    {
-                        // Application logging may have reentered the session before the write.
-                        if (_responder == null || report.Connection?.TransportSerial != _transportSerial
-                            || report.Connection.StoreIncarnation != _incarnation)
-                            report.Connection = CaptureUnderLock();
-                        report.TransportAttempted = _responder != null;
-                    }
+                    if (report != null) report.TransportAttempted = true;
                     transmitted = _responder!.Send(message);
                     if (report != null)
                         report.Responder = transmitted ? ResponderResult.WroteLocally : ResponderResult.ReturnedFalse;
@@ -592,7 +595,9 @@ public partial class Session : IDisposable
     /// Logs out from session and closes the network connection
     /// </summary>
     /// <param name="reason"></param>
-    public void Disconnect(string reason)
+    public void Disconnect(string reason) => DisconnectCore(reason, null);
+
+    private CloseStatus DisconnectCore(string reason, long? serial)
     {
         using (EnterSession())
         {
@@ -605,7 +610,10 @@ public partial class Session : IDisposable
             if (_responder is not null)
             {
                 Log.Log(LogLevel.Information, "Session {SessionID} disconnecting: {Reason}", SessionID, reason);
+                if (serial.HasValue && serial != _transportSerial) return CloseStatus.NotCurrent;
+                if (serial.HasValue && _responder == null) return CloseStatus.AlreadyClosed;
                 _responder.Disconnect();
+                if (serial.HasValue && serial != _transportSerial) return CloseStatus.Closed;
                 _responder = null;
             }
             else
@@ -623,6 +631,7 @@ public partial class Session : IDisposable
                 // Stamped before the callback; LogoutReason is not cleared until below,
                 // so both signals are readable from inside OnLogout.
                 Application.OnLogout(SessionID);
+                if (serial.HasValue && serial != _transportSerial) return CloseStatus.Closed;
             }
 
             _state.SentLogout = false;
@@ -630,6 +639,7 @@ public partial class Session : IDisposable
             _state.SentReset = false;
             _state.ClearQueue();
             TapInboundQueueCleared();
+            if (serial.HasValue && serial != _transportSerial) return CloseStatus.Closed;
             // Drop the LogExtended resend-correlation cache; its seqnum keys are recycled next session.
             _resentTracker.Clear();
             // FP Enhancement: 2026-08-10 — drop resend history when sequence numbers may be recycled after disconnect.
@@ -638,6 +648,7 @@ public partial class Session : IDisposable
             if (ResetOnDisconnect)
                 ResetStore("ResetOnDisconnect");
             _state.ResetResendRange();
+            return CloseStatus.Closed;
         }
     }
 
@@ -1104,7 +1115,7 @@ public partial class Session : IDisposable
             else
             {
                 Log.Log(LogLevel.Error, e, "Unsupported message type: {Message}", e.Message);
-                IfSequenceIsCurrent(() => GenerateBusinessMessageReject(message!, Fields.BusinessRejectReason.UNKNOWN_MESSAGE_TYPE, 0));
+                IfSequenceIsCurrent(() => GenerateBusinessMessageReject(message!, BusinessRejectReason.UNKNOWN_MESSAGE_TYPE, 0));
             }
         }
         catch (FieldNotFoundException e)
@@ -1326,10 +1337,18 @@ public partial class Session : IDisposable
                     {
 
                         InitializeResendFields(msg);
-                        if(!ResendApproved(msg, SessionID))
+                        var observer = IsAdminMessage(msg) ? null : Observer<IResendObserver>();
+                        bool approved;
+                        try { approved = ResendApproved(msg, SessionID); }
+                        catch (Exception) when (observer != null)
                         {
-                            if (!IsAdminMessage(msg))
-                                ReportReplay(originalStore, msgSeqNum, ReplayDecision.RefusedByToApp, null);
+                            ReportReplay(observer, originalStore, msgSeqNum, ReplayDecision.ApplicationThrew, null);
+                            throw;
+                        }
+                        if (!approved)
+                        {
+                            if (observer != null)
+                                ReportReplay(observer, originalStore, msgSeqNum, ReplayDecision.RefusedByToApp, null);
                             continue;
                         }
 
@@ -1338,13 +1357,13 @@ public partial class Session : IDisposable
                         using (EnterSession())
                         {
                             stopped = _responder is null || !IsSequenceCurrent();
-                            bool observe = Application is IResendObserver && !IsAdminMessage(msg);
                             if (stopped)
                             {
-                                if (observe) ReportReplay(originalStore, msgSeqNum, ReplayDecision.Stopped, null);
+                                if (observer != null)
+                                    ReportReplay(observer, originalStore, msgSeqNum, ReplayDecision.Stopped, null);
                                 break;
                             }
-                            var attempt = observe ? new OutboundSendReport() : null;
+                            var attempt = observer == null ? null : new OutboundSendReport();
                             try
                             {
                                 if (begin != 0)
@@ -1354,7 +1373,8 @@ public partial class Session : IDisposable
                             }
                             finally
                             {
-                                if (observe) ReportReplay(originalStore, msgSeqNum, ReplayDecision.Approved, attempt);
+                                if (observer != null)
+                                    ReportReplay(observer, originalStore, msgSeqNum, ReplayDecision.Approved, attempt);
                             }
                         }
                         // FP Enhancement: 2026-06-08 — mirror the outbound LogExtended hook for replayed messages. The resend path sends via Send(string), bypassing SendRaw where LogExtended is invoked, so tracked resent application messages were missing from the extended XML/JSON audit stream. (LogExtended itself skips admin message types.)
@@ -2648,7 +2668,13 @@ public partial class Session : IDisposable
 
             string messageString = message.ConstructString();
             if (0UL == seqNum)
+            {
+                // A synchronous callback may reset or consume the sequence even under this monitor.
+                if (report != null && (report.SequenceEpoch != _state.Resets || report.StoreIncarnation != _incarnation
+                    || report.MsgSeqNum != _state.NextSenderMsgSeqNum || report.MsgSeqNum != message.Header.GetULong(Tags.MsgSeqNum)))
+                    throw new InvalidOperationException("Outbound sequence changed during message preparation.");
                 PersistCore(message, messageString, report);
+            }
 
             // FP Enhancement: 2026-05-24 — mirror the incoming LogExtended hook for outbound messages so tracked sends are emitted via Log.OnIncomingAndOutgoing.
             var result = SendFrame(messageString, report);
