@@ -33,6 +33,10 @@ public partial class Session : IDisposable
     // FP Enhancement: 2026-12-17 — the sequence (SessionState.Resets) that the message being handled belongs to; null
     // between messages. One field is enough, because a session has one reader.
     private long? _arrivalSequence;
+
+    // FP Enhancement: 2026-12-18 - An arrival belongs to its reader, including synchronous queue drain.
+    [ThreadStatic] private static ConnectionToken? _currentInbound;
+    public static ConnectionToken? CurrentInbound => _currentInbound;
     private readonly SessionSchedule _schedule;
     private readonly SessionState _state;
     private readonly IMessageFactory _msgFactory;
@@ -643,6 +647,14 @@ public partial class Session : IDisposable
     /// </summary>
     public void Next()
     {
+        var previous = _currentInbound;
+        _currentInbound = null;
+        try { MaintainSession(); }
+        finally { _currentInbound = previous; }
+    }
+
+    private void MaintainSession()
+    {
         if (!HasResponder)
             return;
 
@@ -726,8 +738,7 @@ public partial class Session : IDisposable
     /// <param name="msgStr"></param>
     public void Next(string msgStr)
     {
-        _arrivalSequence = _state.Resets;
-        NextArrival(msgStr);
+        NextArrival(msgStr, null, _state.Resets);
     }
 
     // FP Enhancement: 2026-12-17 — a message read before its connection was dropped must not be processed: the sequence may
@@ -738,22 +749,24 @@ public partial class Session : IDisposable
     /// </summary>
     internal void NextFrom(IResponder reader, string msgStr)
     {
-        bool connected;
+        ConnectionToken? arrival;
         using (EnterSession())
         {
-            connected = IsConnectedTo(reader);
-            if (connected)
-                _arrivalSequence = _state.Resets;
+            arrival = ReferenceEquals(_responder, reader) ? CaptureUnderLock() : null;
         }
 
-        if (connected)
-            NextArrival(msgStr);
+        if (arrival != null)
+            NextArrival(msgStr, arrival, arrival.SequenceEpoch);
         else
             Discard(msgStr);
     }
 
-    private void NextArrival(string msgStr)
+    private void NextArrival(string msgStr, ConnectionToken? arrival, long sequence)
     {
+        var previous = _currentInbound;
+        var previousSequence = _arrivalSequence;
+        _currentInbound = arrival;
+        _arrivalSequence = sequence;
         try
         {
             // FP Enhancement: capture the verbatim inbound frame once per wire arrival, before parsing
@@ -766,7 +779,8 @@ public partial class Session : IDisposable
         }
         finally
         {
-            _arrivalSequence = null;
+            _arrivalSequence = previousSequence;
+            _currentInbound = previous;
         }
     }
 
@@ -2652,7 +2666,9 @@ public partial class Session : IDisposable
             _state.Dispose();
             lock (Sessions)
             {
-                Sessions.Remove(SessionID);
+                // FP Enhancement: 2026-12-18 - Late disposal must not unregister the successor.
+                if (Sessions.TryGetValue(SessionID, out var current) && ReferenceEquals(current, this))
+                    Sessions.Remove(SessionID);
             }
         }
         Disposed = true;
