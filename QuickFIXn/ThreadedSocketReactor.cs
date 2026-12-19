@@ -114,7 +114,7 @@ public class ThreadedSocketReactor
         }
     }
 
-    private void AcceptTcpClientCallback( IAsyncResult ar )
+    internal void AcceptTcpClientCallback( IAsyncResult ar )
     {
         // If socket is in process of shutting down then a client may
         // still be able to connect until it has shutdown
@@ -132,10 +132,17 @@ public class ThreadedSocketReactor
             t.Exited += OnClientHandlerThreadExited;
             lock (_sync)
             {
+                // FP Enhancement: 2026-12-19 — StopAccepting or Shutdown can run while this connection is being accepted (an SSL
+                // handshake happens above). Nothing would close a client registered after that, so drop it.
+                if (!IsRunning)
+                {
+                    t.Dispose();
+                    return;
+                }
                 _clientThreads.Add(t.Id, t);
+                // FIXME set the client thread's exception handler here
+                t.Start();
             }
-            // FIXME set the client thread's exception handler here
-            t.Start();
         }
         catch (Exception e)
         {
@@ -144,7 +151,18 @@ public class ThreadedSocketReactor
         }
         if( IsRunning )
         {
-            listener.BeginAcceptTcpClient( AcceptTcpClientCallback, listener );
+            // FP Enhancement: 2026-12-19 — the listener can be closed after the check above, and an exception that leaves this
+            // pool-thread callback ends the process. Not done under _sync: the next callback, and its SSL handshake, can run
+            // inside this call, and would then block StopAccepting and Shutdown.
+            try
+            {
+                listener.BeginAcceptTcpClient( AcceptTcpClientCallback, listener );
+            }
+            catch (InvalidOperationException e) // includes ObjectDisposedException
+            {
+                if (IsRunning)
+                    _nonSessionLog.Log(LogLevel.Error, e, "Error accepting the next connection");
+            }
         }
     }
 
