@@ -116,16 +116,21 @@ public class ThreadedSocketReactor
 
     internal void AcceptTcpClientCallback( IAsyncResult ar )
     {
-        // If socket is in process of shutting down then a client may
-        // still be able to connect until it has shutdown
-        // but really we don't want to do anything with the connection so just ignore it
-        if (!IsRunning)
-            return;
-
         TcpListener listener = (TcpListener)ar.AsyncState!;
+        TcpClient? client = null;
         try
         {
-            TcpClient client = listener.EndAcceptTcpClient(ar);
+            client = listener.EndAcceptTcpClient(ar);
+
+            // If socket is in process of shutting down then a client may
+            // still be able to connect until it has shutdown
+            // but really we don't want to do anything with the connection.
+            // FP Enhancement: 2026-12-19 — close it; a client that is only ignored stays connected.
+            if (!IsRunning)
+            {
+                client.Dispose();
+                return;
+            }
             ApplySocketOptions(client, _socketSettings);
             ClientHandlerThread t = new ClientHandlerThread(
                 client, _nextClientId++, _socketSettings, _acceptorSocketDescriptor, _loggerFactory);
@@ -146,6 +151,7 @@ public class ThreadedSocketReactor
         }
         catch (Exception e)
         {
+            client?.Dispose();
             if (IsRunning)
                 _nonSessionLog.Log(LogLevel.Error, e, "Error accepting connection");
         }
@@ -158,7 +164,7 @@ public class ThreadedSocketReactor
             {
                 listener.BeginAcceptTcpClient( AcceptTcpClientCallback, listener );
             }
-            catch (InvalidOperationException e) // includes ObjectDisposedException
+            catch (Exception e) // the type depends on how far the close had got
             {
                 if (IsRunning)
                     _nonSessionLog.Log(LogLevel.Error, e, "Error accepting the next connection");

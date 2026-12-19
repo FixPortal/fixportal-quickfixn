@@ -87,40 +87,98 @@ public class ThreadedSocketReactorTests
         }
     }
 
+    private static ThreadedSocketReactor CreateReactor(SocketSettings settings, IQuickFixLoggerFactory loggers) =>
+        new(new IPEndPoint(IPAddress.Loopback, 0), settings, acceptorSocketDescriptor: null, loggers);
+
+    private static LogFactoryAdapter NoLogs() => new(new NullLogFactory());
+
+    /// <summary>Connects a client and returns the finished accept, as the listener would pass it to the callback.</summary>
+    private static IAsyncResult AcceptOne(TcpListener listener, TcpClient client)
+    {
+        listener.Start();
+        client.Connect((IPEndPoint)listener.LocalEndpoint);
+        return TaskToAsyncResult.Begin(Task.FromResult(listener.AcceptTcpClient()), callback: null, listener);
+    }
+
+    private static void AssertDisconnected(TcpClient client)
+    {
+        client.ReceiveTimeout = 10_000;
+        Assert.That(client.GetStream().Read(new byte[1]), Is.Zero, "the client should see the connection close");
+    }
+
     [Test]
     public void ClientAcceptedDuringShutdownIsDisconnected()
     {
-        int port = OccupyAPort();
-        _tcpListener!.Stop();
         using var loggers = new HeldAcceptLoggerFactory();
-        var reactor = new ThreadedSocketReactor(
-            new IPEndPoint(IPAddress.Loopback, port), new SocketSettings(), acceptorSocketDescriptor: null, loggers);
-        reactor.Start();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
         using var client = new TcpClient();
-        client.Connect(IPAddress.Loopback, port);
-        Assert.That(loggers.Accepting.Wait(TimeSpan.FromSeconds(30)), Is.True, "the connection was never accepted");
+        IAsyncResult accept = AcceptOne(listener, client);
+        var reactor = CreateReactor(new SocketSettings(), loggers);
+        reactor.Start();
 
+        Task callback = Task.Run(() => reactor.AcceptTcpClientCallback(accept));
+        Assert.That(loggers.Accepting.Wait(TimeSpan.FromSeconds(30)), Is.True, "the connection was never accepted");
         reactor.Shutdown();
         loggers.Release.Set();
+        Assert.That(callback.Wait(TimeSpan.FromSeconds(30)), Is.True, "the callback never finished");
 
-        client.ReceiveTimeout = 10_000;
-        Assert.That(client.GetStream().Read(new byte[1]), Is.Zero, "the client should see the connection close");
+        AssertDisconnected(client);
+    }
+
+    [Test]
+    public void ClientWhoseCallbackRunsAfterShutdownIsDisconnected()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var client = new TcpClient();
+        IAsyncResult accept = AcceptOne(listener, client);
+        var reactor = CreateReactor(new SocketSettings(), NoLogs());
+        reactor.Start();
+        reactor.Shutdown();
+
+        reactor.AcceptTcpClientCallback(accept);
+
+        AssertDisconnected(client);
+    }
+
+    [Test]
+    public void ClientThatCannotBeSetUpIsDisconnected()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var client = new TcpClient();
+        IAsyncResult accept = AcceptOne(listener, client);
+        // SSL without a certificate fails while the client handler is being built.
+        var ssl = new SettingsDictionary();
+        ssl.SetBool(SessionSettings.SSL_ENABLE, true);
+        var settings = new SocketSettings();
+        settings.Configure(ssl);
+        var reactor = CreateReactor(settings, NoLogs());
+        reactor.Start();
+        try
+        {
+            reactor.AcceptTcpClientCallback(accept);
+
+            AssertDisconnected(client);
+        }
+        finally
+        {
+            reactor.Shutdown();
+        }
     }
 
     [Test]
     public void ListenerClosedBeforeTheNextAcceptDoesNotThrow()
     {
         // The callback runs on a pool thread, so an exception that leaves it ends the process.
-        var closed = new TcpListener(IPAddress.Loopback, 0);
+        using var closed = new TcpListener(IPAddress.Loopback, 0);
         closed.Start();
         closed.Stop();
-        var reactor = new ThreadedSocketReactor(
-            new IPEndPoint(IPAddress.Loopback, 0), new SocketSettings(), acceptorSocketDescriptor: null,
-            new LogFactoryAdapter(new NullLogFactory()));
+        IAsyncResult accept = TaskToAsyncResult.Begin(
+            Task.FromException<TcpClient>(new ObjectDisposedException(nameof(TcpListener))), callback: null, closed);
+        var reactor = CreateReactor(new SocketSettings(), NoLogs());
         reactor.Start();
         try
         {
-            Assert.DoesNotThrow(() => reactor.AcceptTcpClientCallback(new TaskCompletionSource(closed).Task));
+            Assert.DoesNotThrow(() => reactor.AcceptTcpClientCallback(accept));
         }
         finally
         {
