@@ -4,6 +4,7 @@ using System.IO;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 using QuickFix.Logger;
 using QuickFix.Util;
@@ -69,8 +70,9 @@ internal sealed class SslStreamFactory
     /// Creates a SslStream in server mode and authenticate.
     /// </summary>
     /// <param name="innerStream">The stream to use for the actual (ssl encrypted) communication.</param>
+    /// <param name="cancellationToken">Cancels the handshake.</param>
     /// <returns>a ssl enabled stream</returns>
-    public Stream CreateServerStreamAndAuthenticate(Stream innerStream)
+    public Stream CreateServerStreamAndAuthenticate(Stream innerStream, CancellationToken cancellationToken = default)
     {
         SslStream sslStream = new SslStream(
             innerStream,
@@ -92,14 +94,15 @@ internal sealed class SslStreamFactory
                 throw new AuthenticationException("Failed to load ServerCertificate");
             }
 
-            sslStream.AuthenticateAsServer(new SslServerAuthenticationOptions
+            // FP Enhancement: 2026-12-19 — the synchronous call cannot be cancelled, and waits for ever for a silent client.
+            sslStream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
             {
                 ServerCertificate = serverCertificate,
                 ClientCertificateRequired = _socketSettings.RequireClientCertificate,
                 EnabledSslProtocols = _socketSettings.SslProtocol,
                 CertificateRevocationCheckMode = _socketSettings.CheckCertificateRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck,
                 EncryptionPolicy = EncryptionPolicy.RequireEncryption
-            });
+            }, cancellationToken).GetAwaiter().GetResult();
         }
         catch (AuthenticationException ex)
         {

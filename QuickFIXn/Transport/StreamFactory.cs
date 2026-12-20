@@ -181,9 +181,11 @@ internal static class StreamFactory
     /// <param name="tcpClient">The TCP client.</param>
     /// <param name="settings">The socket settings.</param>
     /// <param name="loggerFactory"></param>
+    /// <param name="cancellationToken">Cancels an SSL handshake.</param>
     /// <returns>an opened and initiated stream which can be read and written to</returns>
     /// <exception cref="System.ArgumentException">tcp client must be connected in order to get stream;tcpClient</exception>
-    internal static Stream CreateServerStream(TcpClient tcpClient, SocketSettings settings, IQuickFixLoggerFactory loggerFactory)
+    internal static Stream CreateServerStream(
+        TcpClient tcpClient, SocketSettings settings, IQuickFixLoggerFactory loggerFactory, CancellationToken cancellationToken)
     {
         if (tcpClient.Connected == false)
             throw new ArgumentException("tcp client must be connected in order to get stream", nameof(tcpClient));
@@ -191,7 +193,7 @@ internal static class StreamFactory
         Stream stream = tcpClient.GetStream();
         if (settings.UseSSL)
         {
-            stream = new SslStreamFactory(settings, loggerFactory).CreateServerStreamAndAuthenticate(stream);
+            stream = new SslStreamFactory(settings, loggerFactory).CreateServerStreamAndAuthenticate(stream, cancellationToken);
         }
 
         return stream;

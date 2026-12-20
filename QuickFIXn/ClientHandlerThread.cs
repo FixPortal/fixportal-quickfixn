@@ -29,6 +29,8 @@ internal class ClientHandlerThread : IResponder, IDisposable
 
     private Thread? _thread = null;
     private volatile bool _isShutdownRequested = false;
+    // Not disposed: Shutdown can be called after Dispose, and without a timer there is nothing to release.
+    private readonly CancellationTokenSource _stopHandshake = new();
     private readonly SocketReader _socketReader;
 
     internal ClientHandlerThread(
@@ -52,6 +54,7 @@ internal class ClientHandlerThread : IResponder, IDisposable
     {
         // TODO - need the reason param?
         _isShutdownRequested = true;
+        _stopHandshake.Cancel();
     }
 
     public void Join()
@@ -67,6 +70,15 @@ internal class ClientHandlerThread : IResponder, IDisposable
 
     private void Run()
     {
+        try
+        {
+            _socketReader.Secure(_stopHandshake.Token);
+        }
+        catch (Exception e)
+        {
+            Shutdown(e.Message);
+        }
+
         while (!_isShutdownRequested)
         {
             try

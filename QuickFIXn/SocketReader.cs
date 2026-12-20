@@ -16,12 +16,14 @@ public class SocketReader : IDisposable
     private readonly byte[] _readBuffer = new byte[BUF_SIZE];
     private readonly Parser _parser = new();
     private Session? _qfSession;
-    private readonly Stream _stream;
+    private Stream _stream;
     private readonly CancellationTokenSource _readCancellationTokenSource = new();
     private readonly TcpClient _tcpClient;
     private readonly ClientHandlerThread _responder;
     private readonly AcceptorSocketDescriptor? _acceptorDescriptor;
     private readonly ILogger _nonSessionLog;
+    private readonly SocketSettings _settings;
+    private readonly IQuickFixLoggerFactory _loggerFactory;
 
     private ILogger UnconditionalLogger => _qfSession?.Log ?? _nonSessionLog;
 
@@ -40,8 +42,35 @@ public class SocketReader : IDisposable
         _tcpClient = tcpClient;
         _responder = responder;
         _acceptorDescriptor = acceptorDescriptor;
-        _stream = Transport.StreamFactory.CreateServerStream(tcpClient, settings, loggerFactory);
+        _settings = settings;
+        _loggerFactory = loggerFactory;
+        _stream = tcpClient.GetStream();
         _nonSessionLog = loggerFactory.CreateNonSessionLogger<SocketReader>();
+    }
+
+    // FP Enhancement: 2026-12-19 — the SSL handshake runs on the client's own thread, with a time limit. It used to run in
+    // the constructor, inside the acceptor's accept callback, where one silent client stopped every other from connecting.
+    /// <summary>Do the SSL handshake, if SSL is on. Call before the first <see cref="Read"/>.</summary>
+    /// <param name="stop">Ends the handshake early.</param>
+    internal void Secure(CancellationToken stop)
+    {
+        if (!_settings.UseSSL)
+            return;
+
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        limit.CancelAfter(_settings.SslHandshakeTimeout);
+        try
+        {
+            _stream = Transport.StreamFactory.CreateServerStream(_tcpClient, _settings, _loggerFactory, limit.Token);
+        }
+        catch (Exception e)
+        {
+            if (!stop.IsCancellationRequested)
+                _nonSessionLog.Log(LogLevel.Error, e, "Disconnecting {Endpoint}: the SSL handshake {Outcome}",
+                    _tcpClient.Client.RemoteEndPoint,
+                    limit.IsCancellationRequested ? $"did not finish within {_settings.SslHandshakeTimeout}" : "failed");
+            throw;
+        }
     }
 
     public void Read()
