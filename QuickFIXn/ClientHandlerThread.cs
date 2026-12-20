@@ -54,8 +54,11 @@ internal class ClientHandlerThread : IResponder, IDisposable
     {
         // TODO - need the reason param?
         _isShutdownRequested = true;
-        _stopHandshake.Cancel();
+        CancelHandshake();
     }
+
+    /// <summary>Disconnect the client if it has not finished its SSL handshake; otherwise do nothing.</summary>
+    internal void CancelHandshake() => _stopHandshake.Cancel();
 
     public void Join()
     {

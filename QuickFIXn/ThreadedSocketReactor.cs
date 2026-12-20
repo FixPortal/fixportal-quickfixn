@@ -1,7 +1,8 @@
 using System;
-using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 using QuickFix.Logger;
 
@@ -30,9 +31,10 @@ public class ThreadedSocketReactor
     private readonly object _sync = new ();
     private State _state = State.SHUTDOWN_COMPLETE;
     private long _nextClientId = 0;
-    private int _startCount = 0;
-    private readonly Dictionary<long, ClientHandlerThread> _clientThreads = new ();
-    private readonly TcpListener _tcpListener;
+    // Concurrent, so that a client's thread can end without _sync: Shutdown holds it while it waits for those threads.
+    private readonly ConcurrentDictionary<long, ClientHandlerThread> _clientThreads = new ();
+    private readonly IPEndPoint _serverSocketEndPoint;
+    private TcpListener? _tcpListener;
     private readonly SocketSettings _socketSettings;
     private readonly AcceptorSocketDescriptor? _acceptorSocketDescriptor;
     private readonly ILogger _nonSessionLog;
@@ -45,7 +47,7 @@ public class ThreadedSocketReactor
         IQuickFixLoggerFactory loggerFactory)
     {
         _socketSettings = socketSettings;
-        _tcpListener = new TcpListener(serverSocketEndPoint);
+        _serverSocketEndPoint = serverSocketEndPoint;
         _acceptorSocketDescriptor = acceptorSocketDescriptor;
         _loggerFactory = loggerFactory;
         _nonSessionLog = loggerFactory.CreateNonSessionLogger<ThreadedSocketReactor>();
@@ -59,10 +61,12 @@ public class ThreadedSocketReactor
             {
                 try
                 {
+                    // FP Enhancement: 2026-12-20 — a new listener for each start, so that a callback left over from before a
+                    // restart is recognised, and cannot begin a second accept loop.
+                    _tcpListener = new TcpListener(_serverSocketEndPoint);
                     _tcpListener.Start();
                     _state = State.RUNNING;
-                    _startCount++;
-                    BeginAccept(_tcpListener, _startCount);
+                    _tcpListener.BeginAcceptTcpClient(AcceptTcpClientCallback, _tcpListener);
                 }
                 catch (Exception e) {
                     _nonSessionLog.Log(LogLevel.Error, e, "Error starting listener");
@@ -81,8 +85,11 @@ public class ThreadedSocketReactor
                 try
                 {
                     _state = State.SHUTDOWN_REQUESTED;
-                    _tcpListener.Server.Close();
+                    _tcpListener!.Server.Close();
                     _tcpListener.Stop();
+                    // A client still in its SSL handshake must not log on while the acceptor is stopping.
+                    foreach (ClientHandlerThread t in _clientThreads.Values)
+                        t.CancelHandshake();
                 }
                 catch (Exception e)
                 {
@@ -103,7 +110,7 @@ public class ThreadedSocketReactor
                     if (ReactorState == State.RUNNING)
                     {
                         _state = State.SHUTDOWN_REQUESTED;
-                        _tcpListener.Server.Close();
+                        _tcpListener!.Server.Close();
                         _tcpListener.Stop();
                     }
                     ShutdownClientHandlerThreads();
@@ -116,56 +123,64 @@ public class ThreadedSocketReactor
         }
     }
 
-    private void BeginAccept(TcpListener listener, int start) =>
-        listener.BeginAcceptTcpClient(ar => AcceptTcpClientCallback(ar, start), listener);
+    /// <summary>The listener of the latest start.</summary>
+    internal TcpListener Listener => _tcpListener!;
 
-    // FP Enhancement: 2026-12-19 — runs under _sync, so StopAccepting, Shutdown and Start cannot run part-way through. Nothing
-    // here may wait for the client: the SSL handshake is done on the client's own thread.
-    /// <param name="ar">The finished accept.</param>
-    /// <param name="start">Which call of <see cref="Start"/> began it. A callback can be left over from before a restart.</param>
-    internal void AcceptTcpClientCallback(IAsyncResult ar, int start)
+    private bool IsAcceptingFrom(TcpListener listener) => IsRunning && ReferenceEquals(listener, _tcpListener);
+
+    // FP Enhancement: 2026-12-20 — nothing here may wait for the client, or every other client waits too: the SSL handshake is
+    // done on the client's own thread. The logger factory and the log can be user code, so neither is called under _sync.
+    internal void AcceptTcpClientCallback( IAsyncResult ar )
     {
-        lock (_sync)
+        TcpListener listener = (TcpListener)ar.AsyncState!;
+        TcpClient? client = null;
+        try
         {
-            TcpListener listener = (TcpListener)ar.AsyncState!;
-            bool isCurrent = IsRunning && start == _startCount;
-            TcpClient? client = null;
-            try
+            client = listener.EndAcceptTcpClient(ar);
+            ApplySocketOptions(client, _socketSettings);
+            ClientHandlerThread t = new ClientHandlerThread(
+                client, Interlocked.Increment(ref _nextClientId), _socketSettings, _acceptorSocketDescriptor, _loggerFactory);
+            t.Exited += OnClientHandlerThreadExited;
+            bool isAccepted;
+            lock (_sync)
             {
-                client = listener.EndAcceptTcpClient(ar);
-
-                // If socket is in process of shutting down then a client may
-                // still be able to connect until it has shutdown
-                // but really we don't want to do anything with the connection.
-                // Close it; a client that is only ignored stays connected.
-                if (!isCurrent)
+                isAccepted = IsAcceptingFrom(listener);
+                if (isAccepted)
                 {
-                    client.Dispose();
-                    return;
+                    _clientThreads[t.Id] = t;
+                    // FIXME set the client thread's exception handler here
+                    t.Start();
                 }
-                ApplySocketOptions(client, _socketSettings);
-                ClientHandlerThread t = new ClientHandlerThread(
-                    client, _nextClientId++, _socketSettings, _acceptorSocketDescriptor, _loggerFactory);
-                t.Exited += OnClientHandlerThreadExited;
-                _clientThreads.Add(t.Id, t);
-                // FIXME set the client thread's exception handler here
-                t.Start();
-            }
-            catch (Exception e)
-            {
-                client?.Dispose();
-                if (!isCurrent)
-                    return;
-                _nonSessionLog.Log(LogLevel.Error, e, "Error accepting connection");
             }
 
+            // If socket is in process of shutting down then a client may
+            // still be able to connect until it has shutdown
+            // but really we don't want to do anything with the connection.
+            // FP Enhancement: 2026-12-19 — close it; a client that is only ignored stays connected.
+            if (!isAccepted)
+            {
+                t.Dispose();
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            client?.Dispose();
+            if (IsAcceptingFrom(listener))
+                _nonSessionLog.Log(LogLevel.Error, e, "Error accepting connection");
+        }
+        if (IsAcceptingFrom(listener))
+        {
+            // FP Enhancement: 2026-12-19 — the listener can be closed after the check above, and an exception that leaves this
+            // pool-thread callback ends the process. Not done under _sync: the next callback can run inside this call.
             try
             {
-                BeginAccept(listener, start);
+                listener.BeginAcceptTcpClient( AcceptTcpClientCallback, listener );
             }
-            catch (Exception e) // one that leaves this pool-thread callback ends the process
+            catch (Exception e) // the type depends on how far the close had got
             {
-                _nonSessionLog.Log(LogLevel.Error, e, "Error accepting the next connection");
+                if (IsAcceptingFrom(listener))
+                    _nonSessionLog.Log(LogLevel.Error, e, "Error accepting the next connection");
             }
         }
     }
@@ -173,14 +188,8 @@ public class ThreadedSocketReactor
 
     internal void OnClientHandlerThreadExited(object sender, ClientHandlerThread.ExitedEventArgs e)
     {
-        lock(_sync)
-        {
-            if(_clientThreads.TryGetValue(e.ClientHandlerThread.Id, out var t))
-            {
-                _clientThreads.Remove(t.Id);
-                t.Dispose();
-            }
-        }
+        if (_clientThreads.TryRemove(e.ClientHandlerThread.Id, out var t))
+            t.Dispose();
     }
 
     /// <summary>
