@@ -136,7 +136,7 @@ QuickFIX/n session configuration is a `.cfg` file with one `[DEFAULT]` section a
 
 | Setting | Section | Type | Required | Description |
 |---|---|---|---|---|
-| `SSLEnable` | DEFAULT/SESSION | bool | No | Enable SSL/TLS. Auto-enabled when `SSLCertificate` is set |
+| `SSLEnable` | DEFAULT/SESSION | bool | No | Enable SSL/TLS. Auto-enabled when `SSLCertificate` is set. An acceptor disconnects a client that has not finished the SSL handshake within 30 seconds |
 | `SSLServerName` | DEFAULT/SESSION | string | No | Expected server certificate CN or DNS SAN for validation |
 | `SSLCertificate` | DEFAULT/SESSION | string | No | Path to PFX certificate file, or cert store name. A `..\` prefix resolves relative to the application base directory |
 | `SSLCertificatePassword` | DEFAULT/SESSION | string | No | Password for a PFX certificate file |

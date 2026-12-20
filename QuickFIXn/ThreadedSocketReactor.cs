@@ -30,6 +30,7 @@ public class ThreadedSocketReactor
     private readonly object _sync = new ();
     private State _state = State.SHUTDOWN_COMPLETE;
     private long _nextClientId = 0;
+    private int _startCount = 0;
     private readonly Dictionary<long, ClientHandlerThread> _clientThreads = new ();
     private readonly TcpListener _tcpListener;
     private readonly SocketSettings _socketSettings;
@@ -60,7 +61,8 @@ public class ThreadedSocketReactor
                 {
                     _tcpListener.Start();
                     _state = State.RUNNING;
-                    _tcpListener.BeginAcceptTcpClient(AcceptTcpClientCallback, _tcpListener);
+                    _startCount++;
+                    BeginAccept(_tcpListener, _startCount);
                 }
                 catch (Exception e) {
                     _nonSessionLog.Log(LogLevel.Error, e, "Error starting listener");
@@ -114,60 +116,56 @@ public class ThreadedSocketReactor
         }
     }
 
-    internal void AcceptTcpClientCallback( IAsyncResult ar )
-    {
-        TcpListener listener = (TcpListener)ar.AsyncState!;
-        TcpClient? client = null;
-        try
-        {
-            client = listener.EndAcceptTcpClient(ar);
+    private void BeginAccept(TcpListener listener, int start) =>
+        listener.BeginAcceptTcpClient(ar => AcceptTcpClientCallback(ar, start), listener);
 
-            // If socket is in process of shutting down then a client may
-            // still be able to connect until it has shutdown
-            // but really we don't want to do anything with the connection.
-            // FP Enhancement: 2026-12-19 — close it; a client that is only ignored stays connected.
-            if (!IsRunning)
+    // FP Enhancement: 2026-12-19 — runs under _sync, so StopAccepting, Shutdown and Start cannot run part-way through. Nothing
+    // here may wait for the client: the SSL handshake is done on the client's own thread.
+    /// <param name="ar">The finished accept.</param>
+    /// <param name="start">Which call of <see cref="Start"/> began it. A callback can be left over from before a restart.</param>
+    internal void AcceptTcpClientCallback(IAsyncResult ar, int start)
+    {
+        lock (_sync)
+        {
+            TcpListener listener = (TcpListener)ar.AsyncState!;
+            bool isCurrent = IsRunning && start == _startCount;
+            TcpClient? client = null;
+            try
             {
-                client.Dispose();
-                return;
-            }
-            ApplySocketOptions(client, _socketSettings);
-            ClientHandlerThread t = new ClientHandlerThread(
-                client, _nextClientId++, _socketSettings, _acceptorSocketDescriptor, _loggerFactory);
-            t.Exited += OnClientHandlerThreadExited;
-            lock (_sync)
-            {
-                // FP Enhancement: 2026-12-19 — StopAccepting or Shutdown can run while this connection is being accepted (an SSL
-                // handshake happens above). Nothing would close a client registered after that, so drop it.
-                if (!IsRunning)
+                client = listener.EndAcceptTcpClient(ar);
+
+                // If socket is in process of shutting down then a client may
+                // still be able to connect until it has shutdown
+                // but really we don't want to do anything with the connection.
+                // Close it; a client that is only ignored stays connected.
+                if (!isCurrent)
                 {
-                    t.Dispose();
+                    client.Dispose();
                     return;
                 }
+                ApplySocketOptions(client, _socketSettings);
+                ClientHandlerThread t = new ClientHandlerThread(
+                    client, _nextClientId++, _socketSettings, _acceptorSocketDescriptor, _loggerFactory);
+                t.Exited += OnClientHandlerThreadExited;
                 _clientThreads.Add(t.Id, t);
                 // FIXME set the client thread's exception handler here
                 t.Start();
             }
-        }
-        catch (Exception e)
-        {
-            client?.Dispose();
-            if (IsRunning)
+            catch (Exception e)
+            {
+                client?.Dispose();
+                if (!isCurrent)
+                    return;
                 _nonSessionLog.Log(LogLevel.Error, e, "Error accepting connection");
-        }
-        if( IsRunning )
-        {
-            // FP Enhancement: 2026-12-19 — the listener can be closed after the check above, and an exception that leaves this
-            // pool-thread callback ends the process. Not done under _sync: the next callback, and its SSL handshake, can run
-            // inside this call, and would then block StopAccepting and Shutdown.
+            }
+
             try
             {
-                listener.BeginAcceptTcpClient( AcceptTcpClientCallback, listener );
+                BeginAccept(listener, start);
             }
-            catch (Exception e) // the type depends on how far the close had got
+            catch (Exception e) // one that leaves this pool-thread callback ends the process
             {
-                if (IsRunning)
-                    _nonSessionLog.Log(LogLevel.Error, e, "Error accepting the next connection");
+                _nonSessionLog.Log(LogLevel.Error, e, "Error accepting the next connection");
             }
         }
     }

@@ -116,11 +116,17 @@ public class ThreadedSocketReactorTests
         var reactor = CreateReactor(new SocketSettings(), loggers);
         reactor.Start();
 
-        Task callback = Task.Run(() => reactor.AcceptTcpClientCallback(accept));
+        Task callback = Task.Run(() => reactor.AcceptTcpClientCallback(accept, start: 1));
         Assert.That(loggers.Accepting.Wait(TimeSpan.FromSeconds(30)), Is.True, "the connection was never accepted");
-        reactor.Shutdown();
+        var shutdown = new Thread(reactor.Shutdown);
+        shutdown.Start();
+        // Shutdown waits for the callback, or has finished if nothing makes it wait.
+        Assert.That(SpinWait.SpinUntil(
+            () => (shutdown.ThreadState & (ThreadState.WaitSleepJoin | ThreadState.Stopped)) != 0,
+            TimeSpan.FromSeconds(30)), Is.True);
         loggers.Release.Set();
         Assert.That(callback.Wait(TimeSpan.FromSeconds(30)), Is.True, "the callback never finished");
+        Assert.That(shutdown.Join(TimeSpan.FromSeconds(30)), Is.True, "Shutdown never finished");
 
         AssertDisconnected(client);
     }
@@ -135,9 +141,32 @@ public class ThreadedSocketReactorTests
         reactor.Start();
         reactor.Shutdown();
 
-        reactor.AcceptTcpClientCallback(accept);
+        reactor.AcceptTcpClientCallback(accept, start: 1);
 
         AssertDisconnected(client);
+    }
+
+    [Test]
+    public void CallbackFromBeforeARestartIsIgnored()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        using var client = new TcpClient();
+        IAsyncResult accept = AcceptOne(listener, client);
+        var reactor = CreateReactor(new SocketSettings(), NoLogs());
+        reactor.Start();
+        reactor.Shutdown();
+        reactor.Start();
+        try
+        {
+            // Taking the client would also begin a second accept, beside the one from the restart.
+            reactor.AcceptTcpClientCallback(accept, start: 1);
+
+            AssertDisconnected(client);
+        }
+        finally
+        {
+            reactor.Shutdown();
+        }
     }
 
     [Test]
@@ -146,7 +175,7 @@ public class ThreadedSocketReactorTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         using var client = new TcpClient();
         IAsyncResult accept = AcceptOne(listener, client);
-        // SSL without a certificate fails while the client handler is being built.
+        // SSL without a certificate fails before the handshake starts.
         var ssl = new SettingsDictionary();
         ssl.SetBool(SessionSettings.SSL_ENABLE, true);
         var settings = new SocketSettings();
@@ -155,7 +184,7 @@ public class ThreadedSocketReactorTests
         reactor.Start();
         try
         {
-            reactor.AcceptTcpClientCallback(accept);
+            reactor.AcceptTcpClientCallback(accept, start: 1);
 
             AssertDisconnected(client);
         }
@@ -178,7 +207,7 @@ public class ThreadedSocketReactorTests
         reactor.Start();
         try
         {
-            Assert.DoesNotThrow(() => reactor.AcceptTcpClientCallback(accept));
+            Assert.DoesNotThrow(() => reactor.AcceptTcpClientCallback(accept, start: 1));
         }
         finally
         {
