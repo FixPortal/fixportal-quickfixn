@@ -142,7 +142,7 @@ public class SocketSettings : ICloneable
     /// </value>
     public bool RequireClientCertificate { get; internal set; }
 
-    // FP Enhancement: 2026-12-19 — an acceptor drops a client that has not finished the SSL handshake in this time.
+    // FP Enhancement: 2026-12-20 — an acceptor drops a client that has not finished the SSL handshake in this time.
     internal TimeSpan SslHandshakeTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     #endregion

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using System.IO;
 using System;
@@ -48,7 +49,7 @@ public class SocketReader : IDisposable
         _nonSessionLog = loggerFactory.CreateNonSessionLogger<SocketReader>();
     }
 
-    // FP Enhancement: 2026-12-19 — the SSL handshake runs on the client's own thread, with a time limit. It used to run in
+    // FP Enhancement: 2026-12-20 — the SSL handshake runs on the client's own thread, with a time limit. It used to run in
     // the constructor, inside the acceptor's accept callback, where one silent client stopped every other from connecting.
     /// <summary>Do the SSL handshake, if SSL is on. Call before the first <see cref="Read"/>.</summary>
     /// <param name="stop">Ends the handshake early.</param>
@@ -58,16 +59,20 @@ public class SocketReader : IDisposable
             return;
 
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        limit.CancelAfter(_settings.SslHandshakeTimeout);
+        EndPoint? endpoint = null;
         try
         {
-            _stream = Transport.StreamFactory.CreateServerStream(_tcpClient, _settings, _loggerFactory, limit.Token);
+            endpoint = _tcpClient.Client.RemoteEndPoint;
+            // Closing the socket is what ends a blocked handshake.
+            using CancellationTokenRegistration registration = limit.Token.Register(_tcpClient.Close);
+            limit.CancelAfter(_settings.SslHandshakeTimeout);
+            _stream = Transport.StreamFactory.CreateServerStream(_tcpClient, _settings, _loggerFactory);
+            limit.Token.ThrowIfCancellationRequested();
         }
         catch (Exception e)
         {
             if (!stop.IsCancellationRequested)
-                _nonSessionLog.Log(LogLevel.Error, e, "Disconnecting {Endpoint}: the SSL handshake {Outcome}",
-                    _tcpClient.Client.RemoteEndPoint,
+                _nonSessionLog.Log(LogLevel.Error, e, "Disconnecting {Endpoint}: the SSL handshake {Outcome}", endpoint,
                     limit.IsCancellationRequested ? $"did not finish within {_settings.SslHandshakeTimeout}" : "failed");
             throw;
         }
