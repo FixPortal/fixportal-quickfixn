@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -137,11 +138,9 @@ BeginString = FIX.4.4
             Session.LookupSession(id)?.Dispose();
     }
 
-    // What must hold for a session after the acceptor constructor that built it has failed.
-    private static void AssertNothingLeftBehind(Session session, SessionSettings corrected)
+    // Every store file and log file in the folder.
+    private static void AssertNoFileIsOpen()
     {
-        Assert.That(session.Disposed, Is.True, "the session was not disposed");
-        Assert.That(Session.LookupSession(session.SessionID), Is.Null, "the session is still registered");
         foreach (string file in Directory.GetFiles(CtorLeakDir))
         {
             Assert.That(
@@ -149,6 +148,14 @@ BeginString = FIX.4.4
                 Throws.Nothing,
                 $"{Path.GetFileName(file)} is still open");
         }
+    }
+
+    // What must hold for a session after the acceptor constructor that built it has failed.
+    private static void AssertNothingLeftBehind(Session session, SessionSettings corrected)
+    {
+        Assert.That(session.Disposed, Is.True, "the session was not disposed");
+        Assert.That(Session.LookupSession(session.SessionID), Is.Null, "the session is still registered");
+        AssertNoFileIsOpen();
 
         // What a host does next: build and start an acceptor over the same store, in the same process.
         Assert.That(
@@ -340,6 +347,47 @@ BeginString = FIX.4.4
         {
             DisposeLeftovers(failing.First, settings);
             failing.Second?.Dispose();
+        }
+    }
+
+    [Test]
+    public void DisposeReleasesTheRestWhenSessionsFailToClose()
+    {
+        SessionSettings settings = TwoSessions();
+        settings.Set(new SessionID("FIX.4.4", "ctorleak", "three"), new SettingsDictionary());
+        var stores = new FailingCloseStoreFactory(failures: 2);
+        var acceptor = new ThreadedSocketAcceptor(
+            new NullApplication(), stores, settings, new FileLogFactory(settings));
+        List<Session> sessions = [.. settings.GetSessions().Select(id => Session.LookupSession(id)!)];
+
+        try
+        {
+            Exception? thrown = Assert.Catch(acceptor.Dispose);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(stores.Thrown, Has.Count.EqualTo(2), "the sessions after the first failure were not disposed");
+                Assert.That(thrown, Is.SameAs(stores.Thrown[0]), "the caller did not get the first failure");
+                Assert.That(thrown!.StackTrace, Does.Contain(nameof(FailingCloseStoreFactory)),
+                    "the failure lost the stack of where it was thrown");
+                Assert.That(stores.Stores.Count(store => store.Closed), Is.EqualTo(1),
+                    "the store that can close was not closed");
+                Assert.That(sessions.Select(session => session.Disposed), Has.All.True, "a session was not disposed");
+                Assert.That(sessions.Select(session => Session.LookupSession(session.SessionID)), Has.All.Null,
+                    "a session is still registered");
+                Assert.That(acceptor.GetSessionIDs(), Is.Empty, "the acceptor still has its sessions");
+                // The logs of the three sessions.
+                AssertNoFileIsOpen();
+                Assert.That(acceptor.Dispose, Throws.Nothing, "a second Dispose threw");
+            });
+        }
+        finally
+        {
+            foreach (Session session in sessions)
+            {
+                try { session.Dispose(); }
+                catch (InvalidOperationException) { /* a store that still had a failure to throw */ }
+            }
         }
     }
 
