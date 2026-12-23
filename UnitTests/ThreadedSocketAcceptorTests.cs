@@ -103,8 +103,10 @@ BeginString = FIX.4.4
     }
 
     // The constructor tests have two sessions and a folder of their own, so a leak cannot reach another test.
-    // Nothing in the folder is deleted.
-    private static readonly string CtorLeakDir = Path.Combine(TestContext.CurrentContext.TestDirectory, "ctor-leak");
+    // The folder is new for every run, so a file from an earlier run cannot satisfy an assertion. Nothing in it
+    // is deleted.
+    private static readonly string CtorLeakDir = Path.Combine(
+        TestContext.CurrentContext.TestDirectory, "ctor-leak", Guid.NewGuid().ToString("N"));
 
     private static SessionSettings TwoSessions(string extraDefault = "")
     {
