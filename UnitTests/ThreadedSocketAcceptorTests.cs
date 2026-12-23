@@ -391,6 +391,35 @@ BeginString = FIX.4.4
         }
     }
 
+    [Test]
+    public void RemoveSessionThatFailsToCloseStillRemovesTheSession()
+    {
+        SessionSettings settings = TwoSessions();
+        var stores = new FailingCloseStoreFactory();
+        using var acceptor = new ThreadedSocketAcceptor(
+            new NullApplication(), stores, settings, new NullLogFactory());
+        var id = new SessionID("FIX.4.4", "ctorleak", "removed");
+        List<IPEndPoint> endPoints = [.. acceptor.EndPoints()];
+        // An address no other session listens on. Nothing binds it: the acceptor is not started.
+        SettingsDictionary OnItsOwnAddress()
+        {
+            var dict = new SettingsDictionary();
+            dict.SetString(SessionSettings.SOCKET_ACCEPT_HOST, "127.0.0.2");
+            return dict;
+        }
+
+        Assert.That(acceptor.AddSession(id, OnItsOwnAddress()), Is.True);
+        Exception? thrown = Assert.Catch(() => acceptor.RemoveSession(id, true));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(thrown, Is.SameAs(stores.Thrown[0]), "the caller did not get the failure of the close");
+            Assert.That(settings.Has(id), Is.False, "the settings of the session were kept");
+            Assert.That(acceptor.EndPoints(), Is.EquivalentTo(endPoints), "the listener only that session used was kept");
+            Assert.That(acceptor.AddSession(id, OnItsOwnAddress()), Is.True, "the session could not be added again");
+        });
+    }
+
     // false: a dictionary file that does not exist, so the session is refused before it is constructed.
     // true: a value that is read after the session was constructed.
     [TestCase(false)]
