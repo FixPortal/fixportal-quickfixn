@@ -304,37 +304,60 @@ public partial class Session : IDisposable
         ILogger logger = loggerFactory.CreateSessionLogger(sessId);
 
         _state = new SessionState(isInitiator, logger, heartBtInt, storeFactory.Create(sessId));
-        _incarnation = IdentifyStore(reset: false);
 
-        // Configuration defaults.
-        // Will be overridden by the SessionFactory with values in the user's configuration.
-        PersistMessages = true;
-        ResetOnDisconnect = false;
-        SendRedundantResendRequests = false;
-        ResendSessionLevelRejects = false;
-        ValidateLengthAndChecksum = true;
-        CheckCompID = true;
-        TimeStampPrecision = TimeStampPrecision.Millisecond;
-        EnableLastMsgSeqNumProcessed = false;
-        MaxMessagesInResendRequest = 0;
-        SendLogoutBeforeTimeoutDisconnect = false;
-        IgnorePossDupResendRequests = false;
-        RequiresOrigSendingTime = true;
-        CheckLatency = true;
-        MaxLatency = 120;
-
-        if (!IsSessionTime)
-            Reset("Out of SessionTime (Session construction)");
-        else if (IsNewSession)
-            Reset("New session");
-
-        lock (Sessions)
+        // FP Enhancement: 2026-12-23 — from here on this session holds an open store, and it registers itself
+        // below. When the rest of the constructor throws, the caller never receives the session, so it releases
+        // both here. These are the steps of Dispose(true), repeated because that method is virtual: called from
+        // this constructor it would run a subclass's override before the subclass's own constructor.
+        try
         {
-            Sessions[SessionID] = this;
-        }
+            _incarnation = IdentifyStore(reset: false);
 
-        Application.OnCreate(SessionID);
-        Log.Log(LogLevel.Information, "Created session");
+            // Configuration defaults.
+            // Will be overridden by the SessionFactory with values in the user's configuration.
+            PersistMessages = true;
+            ResetOnDisconnect = false;
+            SendRedundantResendRequests = false;
+            ResendSessionLevelRejects = false;
+            ValidateLengthAndChecksum = true;
+            CheckCompID = true;
+            TimeStampPrecision = TimeStampPrecision.Millisecond;
+            EnableLastMsgSeqNumProcessed = false;
+            MaxMessagesInResendRequest = 0;
+            SendLogoutBeforeTimeoutDisconnect = false;
+            IgnorePossDupResendRequests = false;
+            RequiresOrigSendingTime = true;
+            CheckLatency = true;
+            MaxLatency = 120;
+
+            if (!IsSessionTime)
+                Reset("Out of SessionTime (Session construction)");
+            else if (IsNewSession)
+                Reset("New session");
+
+            lock (Sessions)
+            {
+                Sessions[SessionID] = this;
+            }
+
+            Application.OnCreate(SessionID);
+            Log.Log(LogLevel.Information, "Created session");
+        }
+        catch
+        {
+            try { _state.Dispose(); }
+            catch (Exception) { /* the constructor's error is the one to report */ }
+
+            lock (Sessions)
+            {
+                // Only this session's own entry: a failure before the registration leaves another session's alone.
+                if (Sessions.TryGetValue(SessionID, out var current) && ReferenceEquals(current, this))
+                    Sessions.Remove(SessionID);
+            }
+
+            Disposed = true;
+            throw;
+        }
     }
 
     #region Static Methods

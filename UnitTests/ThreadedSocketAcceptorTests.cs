@@ -183,20 +183,27 @@ BeginString = FIX.4.4
         }
     }
 
-    // Remembers the session the application is told about.
-    private sealed class OnCreateApplication : NullApplication, IApplication
+    // Remembers the session the application is told about, and can refuse it.
+    private sealed class OnCreateApplication(bool refuses = false) : NullApplication, IApplication
     {
         public Session? Created { get; private set; }
 
-        void IApplication.OnCreate(SessionID sessionId) => Created = Session.LookupSession(sessionId);
+        void IApplication.OnCreate(SessionID sessionId)
+        {
+            Created = Session.LookupSession(sessionId);
+            if (refuses)
+                throw new InvalidOperationException("OnCreate refused");
+        }
     }
 
-    [Test]
-    public void SessionThatFailsDuringCreationLeavesNothingBehind()
+    // false: a value that is read after the session was constructed.
+    // true: the application refuses the session, inside the session's constructor.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SessionThatFailsDuringCreationLeavesNothingBehind(bool inConstructor)
     {
-        // A value that is read after the session was constructed.
-        SessionSettings bad = TwoSessions("CheckLatency = maybe");
-        var app = new OnCreateApplication();
+        SessionSettings bad = inConstructor ? TwoSessions() : TwoSessions("CheckLatency = maybe");
+        var app = new OnCreateApplication(refuses: inConstructor);
 
         try
         {
@@ -206,7 +213,9 @@ BeginString = FIX.4.4
 
             Assert.Multiple(() =>
             {
-                Assert.That(error!.InnerException?.Message, Does.Contain("CheckLatency"));
+                Assert.That(
+                    error!.InnerException?.Message,
+                    Does.Contain(inConstructor ? "OnCreate refused" : "CheckLatency"));
                 AssertNothingLeftBehind(app.Created!, TwoSessions());
             });
         }
@@ -216,12 +225,13 @@ BeginString = FIX.4.4
         }
     }
 
-    [Test]
-    public void SessionFailureIsStillReportedWhenTheReleaseFails()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SessionFailureIsStillReportedWhenTheReleaseFails(bool inConstructor)
     {
-        SessionSettings bad = TwoSessions("CheckLatency = maybe");
+        SessionSettings bad = inConstructor ? TwoSessions() : TwoSessions("CheckLatency = maybe");
         var store = new FirstDisposeFailsStore();
-        var app = new OnCreateApplication();
+        var app = new OnCreateApplication(refuses: inConstructor);
 
         try
         {
@@ -231,7 +241,9 @@ BeginString = FIX.4.4
             Assert.Multiple(() =>
             {
                 Assert.That(store.DisposeFailed, Is.True, "the release was not attempted");
-                Assert.That(error!.InnerException?.Message, Does.Contain("CheckLatency"));
+                Assert.That(
+                    error!.InnerException?.Message,
+                    Does.Contain(inConstructor ? "OnCreate refused" : "CheckLatency"));
             });
         }
         finally
