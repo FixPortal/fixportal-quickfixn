@@ -130,6 +130,24 @@ public class SessionFactory
             _wireTap,
             _outboundSendJournal);
 
+        // FP Enhancement: 2026-12-23 — the new session has registered itself and opened its store, and no caller
+        // holds it yet. When one of its settings cannot be applied, it is released here: nothing else can do it.
+        try
+        {
+            ApplySettings(session, settings);
+        }
+        catch
+        {
+            try { session.Dispose(); }
+            catch (Exception) { /* the settings error is the one to report */ }
+            throw;
+        }
+
+        return session;
+    }
+
+    private static void ApplySettings(Session session, SettingsDictionary settings)
+    {
         if (settings.Has("Encoding")){
             CharEncoding.SetEncoding(settings.GetString(SessionSettings.ENCODING));
         }
@@ -180,8 +198,6 @@ public class SessionFactory
             session.RedactFieldsInLogs = settings.GetIntArray(SessionSettings.REDACT_FIELDS_IN_LOGS);
         if (settings.Has(SessionSettings.REDACTION_LOG_TEXT))
             session.RedactionLogText = settings.GetString(SessionSettings.REDACTION_LOG_TEXT);
-
-        return session;
     }
 
     protected DataDictionary.DataDictionary CreateDataDictionary(SessionID sessionID, SettingsDictionary settings, string settingsKey,

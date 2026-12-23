@@ -101,7 +101,7 @@ BeginString = FIX.4.4
     // Nothing in the folder is deleted.
     private static readonly string CtorLeakDir = Path.Combine(TestContext.CurrentContext.TestDirectory, "ctor-leak");
 
-    private static SessionSettings TwoSessions()
+    private static SessionSettings TwoSessions(string extraDefault = "")
     {
         return new SessionSettings(new StringReader($@"
 [DEFAULT]
@@ -112,6 +112,7 @@ SocketAcceptPort = 0
 FileStorePath = {CtorLeakDir}
 FileLogPath = {CtorLeakDir}
 UseDataDictionary = N
+{extraDefault}
 
 [SESSION]
 SenderCompID = ctorleak
@@ -126,11 +127,36 @@ BeginString = FIX.4.4
     }
 
     // When a leak is present, keep it from outliving the test that found it.
-    private static void DisposeLeftovers(SecondCreateFailsStoreFactory failing, SessionSettings settings)
+    private static void DisposeLeftovers(Session? session, SessionSettings settings)
     {
-        failing.FirstSession?.Dispose();
+        session?.Dispose();
         foreach (SessionID id in settings.GetSessions())
             Session.LookupSession(id)?.Dispose();
+    }
+
+    // What must hold for a session after the acceptor constructor that built it has failed.
+    private static void AssertNothingLeftBehind(Session session, SessionSettings corrected)
+    {
+        Assert.That(session.Disposed, Is.True, "the session was not disposed");
+        Assert.That(Session.LookupSession(session.SessionID), Is.Null, "the session is still registered");
+        foreach (string file in Directory.GetFiles(CtorLeakDir))
+        {
+            Assert.That(
+                () => new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose(),
+                Throws.Nothing,
+                $"{Path.GetFileName(file)} is still open");
+        }
+
+        // What a host does next: build and start an acceptor over the same store, in the same process.
+        Assert.That(
+            () =>
+            {
+                using var retry = new ThreadedSocketAcceptor(
+                    new NullApplication(), new FileStoreFactory(corrected), corrected, new FileLogFactory(corrected));
+                retry.Start();
+            },
+            Throws.Nothing,
+            "a second acceptor over the same store could not be built and started");
     }
 
     [Test]
@@ -144,37 +170,73 @@ BeginString = FIX.4.4
             ConfigError? error = Assert.Throws<ConfigError>(() =>
                 new ThreadedSocketAcceptor(new NullApplication(), failing, settings, new FileLogFactory(settings)));
             Assert.That(failing.FirstSession, Is.Not.Null, "the constructor did not create a session before it failed");
-            Session created = failing.FirstSession!;
 
             Assert.Multiple(() =>
             {
                 Assert.That(error!.InnerException, Is.SameAs(failing.Failure));
-                Assert.That(created.Disposed, Is.True, "the session created before the failure was not disposed");
-                Assert.That(Session.LookupSession(created.SessionID), Is.Null,
-                    "the session created before the failure is still registered");
-                foreach (string file in Directory.GetFiles(CtorLeakDir))
-                {
-                    Assert.That(
-                        () => new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose(),
-                        Throws.Nothing,
-                        $"{Path.GetFileName(file)} is still open");
-                }
-
-                // What a host does next: build and start an acceptor over the same store, in the same process.
-                Assert.That(
-                    () =>
-                    {
-                        using var retry = new ThreadedSocketAcceptor(
-                            new NullApplication(), new FileStoreFactory(settings), settings, new FileLogFactory(settings));
-                        retry.Start();
-                    },
-                    Throws.Nothing,
-                    "a second acceptor over the same store could not be built and started");
+                AssertNothingLeftBehind(failing.FirstSession!, settings);
             });
         }
         finally
         {
-            DisposeLeftovers(failing, settings);
+            DisposeLeftovers(failing.FirstSession, settings);
+        }
+    }
+
+    // Remembers the session the application is told about.
+    private sealed class OnCreateApplication : NullApplication, IApplication
+    {
+        public Session? Created { get; private set; }
+
+        void IApplication.OnCreate(SessionID sessionId) => Created = Session.LookupSession(sessionId);
+    }
+
+    [Test]
+    public void SessionThatFailsDuringCreationLeavesNothingBehind()
+    {
+        // A value that is read after the session was constructed.
+        SessionSettings bad = TwoSessions("CheckLatency = maybe");
+        var app = new OnCreateApplication();
+
+        try
+        {
+            ConfigError? error = Assert.Throws<ConfigError>(() =>
+                new ThreadedSocketAcceptor(app, new FileStoreFactory(bad), bad, new FileLogFactory(bad)));
+            Assert.That(app.Created, Is.Not.Null, "no session was constructed before the failure");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(error!.InnerException?.Message, Does.Contain("CheckLatency"));
+                AssertNothingLeftBehind(app.Created!, TwoSessions());
+            });
+        }
+        finally
+        {
+            DisposeLeftovers(app.Created, bad);
+        }
+    }
+
+    [Test]
+    public void SessionFailureIsStillReportedWhenTheReleaseFails()
+    {
+        SessionSettings bad = TwoSessions("CheckLatency = maybe");
+        var store = new FirstDisposeFailsStore();
+        var app = new OnCreateApplication();
+
+        try
+        {
+            ConfigError? error = Assert.Throws<ConfigError>(() =>
+                new ThreadedSocketAcceptor(app, store, bad, new NullLogFactory()));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(store.DisposeFailed, Is.True, "the release was not attempted");
+                Assert.That(error!.InnerException?.Message, Does.Contain("CheckLatency"));
+            });
+        }
+        finally
+        {
+            DisposeLeftovers(app.Created, bad);
         }
     }
 
@@ -198,12 +260,15 @@ BeginString = FIX.4.4
         }
         finally
         {
-            DisposeLeftovers(failing, settings);
+            DisposeLeftovers(failing.FirstSession, settings);
         }
     }
 
-    [Test]
-    public void AddSessionThatThrowsCanBeAddedAgain()
+    // false: a dictionary file that does not exist, so the session is refused before it is constructed.
+    // true: a value that is read after the session was constructed.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void AddSessionThatThrowsCanBeAddedAgain(bool afterConstruction)
     {
         SessionSettings settings = TwoSessions();
         using var acceptor = new ThreadedSocketAcceptor(
@@ -211,16 +276,25 @@ BeginString = FIX.4.4
         var id = new SessionID("FIX.4.4", "ctorleak", "added");
         HashSet<SessionID> before = settings.GetSessions();
 
-        // A dictionary file that does not exist: the session is refused before it is constructed.
         var bad = new SettingsDictionary();
-        bad.SetString(SessionSettings.USE_DATA_DICTIONARY, "Y");
-        bad.SetString(SessionSettings.DATA_DICTIONARY, Path.Combine(CtorLeakDir, "no-such-dictionary.xml"));
+        if (afterConstruction)
+        {
+            bad.SetString(SessionSettings.CHECK_LATENCY, "maybe");
+        }
+        else
+        {
+            bad.SetString(SessionSettings.USE_DATA_DICTIONARY, "Y");
+            bad.SetString(SessionSettings.DATA_DICTIONARY, Path.Combine(CtorLeakDir, "no-such-dictionary.xml"));
+        }
 
-        Assert.That(() => acceptor.AddSession(id, bad), Throws.InstanceOf<IOException>());
+        Assert.That(
+            () => acceptor.AddSession(id, bad),
+            afterConstruction ? Throws.TypeOf<ConfigError>() : Throws.InstanceOf<IOException>());
 
         Assert.Multiple(() =>
         {
             Assert.That(settings.GetSessions(), Is.EquivalentTo(before), "the settings of the failed session were kept");
+            Assert.That(Session.LookupSession(id), Is.Null, "the failed session is still registered");
             // The defaults give a new dictionary everything a session needs.
             Assert.That(acceptor.AddSession(id, new SettingsDictionary()), Is.True,
                 "a corrected session with the same ID was refused");

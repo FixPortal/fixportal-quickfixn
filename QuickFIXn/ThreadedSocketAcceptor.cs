@@ -122,8 +122,8 @@ public class ThreadedSocketAcceptor : IAcceptor
             // open, and on Windows a second acceptor over the same store then failed on the locked files. These
             // are the release steps of Dispose(true), repeated here because that method is virtual: called from
             // this constructor it would run a subclass's override before the subclass's own constructor.
-            // shortcut: a session whose own creation failed after it was constructed is not in _sessions, so it
-            // is not released here; SessionFactory.Create has to release it and does not yet.
+            // shortcut: a session whose own constructor fails after it opened its store is not in _sessions, so it
+            // is not released here; the Session constructor has to release it and does not yet.
             try
             {
                 DisposeSessions();
