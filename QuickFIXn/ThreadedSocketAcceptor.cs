@@ -473,8 +473,28 @@ public class ThreadedSocketAcceptor : IAcceptor
             else
                 return false; // session already exists
 
-        if (CreateSession(sessionId, dict))
-            return true;
+        try
+        {
+            if (CreateSession(sessionId, dict))
+                return true;
+        }
+        catch
+        {
+            // FP Enhancement: 2026-12-23 — a session that could not be created must not keep its settings. They made
+            // every later AddSession for the same ID return false, and RemoveSession could not clear them, because
+            // the session was never added. The entry stays only when the session was added and its listener then
+            // failed to start: RemoveSession clears both in that case.
+            lock (_sync)
+            {
+                if (!_sessions.ContainsKey(sessionId))
+                {
+                    lock (_settings)
+                        _settings.Remove(sessionId);
+                }
+            }
+
+            throw;
+        }
 
         lock (_settings) // failed to create session, so remove from settings
             _settings.Remove(sessionId);
