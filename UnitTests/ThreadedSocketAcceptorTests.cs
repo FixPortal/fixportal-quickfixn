@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using NUnit.Framework;
 using QuickFix;
@@ -356,5 +357,65 @@ BeginString = FIX.4.4
             Assert.That(ListenerSettings(acceptor, endPoint).SocketNodelay, Is.False,
                 "the corrected session listens with the socket settings of the failed one");
         });
+    }
+
+    [Test]
+    public void AddSessionWhoseListenerCannotStartAddsNothing()
+    {
+        SessionSettings settings = TwoSessions();
+        var id = new SessionID("FIX.4.4", "ctorleak", "blocked");
+        // The test holds the port that the new session wants.
+        var blocker = new TcpListener(IPAddress.Loopback, 0);
+        blocker.Start();
+        try
+        {
+            int port = ((IPEndPoint)blocker.LocalEndpoint).Port;
+            SettingsDictionary OnThePort()
+            {
+                var dict = new SettingsDictionary();
+                dict.SetString(SessionSettings.SOCKET_ACCEPT_PORT, port.ToString());
+                return dict;
+            }
+
+            using var acceptor = new ThreadedSocketAcceptor(
+                new NullApplication(), new FileStoreFactory(settings), settings, new NullLogFactory());
+            acceptor.Start();
+            List<IPEndPoint> endPoints = [.. acceptor.EndPoints()];
+
+            Assert.That(() => acceptor.AddSession(id, OnThePort()), Throws.InstanceOf<SocketException>());
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(Session.LookupSession(id), Is.Null, "the session is still registered");
+                Assert.That(acceptor.GetSessionIDs(), Does.Not.Contain(id), "the acceptor still has the session");
+                Assert.That(settings.Has(id), Is.False, "the settings of the session were kept");
+                Assert.That(acceptor.EndPoints(), Is.EquivalentTo(endPoints), "the listener of the session was kept");
+                string[] files = Directory.GetFiles(CtorLeakDir, FileStore.Prefix(id) + ".*");
+                Assert.That(files, Is.Not.Empty, "the session never opened its store");
+                foreach (string file in files)
+                {
+                    Assert.That(
+                        () => new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose(),
+                        Throws.Nothing,
+                        $"{Path.GetFileName(file)} is still open");
+                }
+
+                blocker.Stop();
+                Assert.That(acceptor.AddSession(id, OnThePort()), Is.True,
+                    "the session was refused after its port became free");
+                Assert.That(
+                    () =>
+                    {
+                        using var client = new TcpClient();
+                        client.Connect(IPAddress.Loopback, port);
+                    },
+                    Throws.Nothing,
+                    "the port of the session does not accept a connection");
+            });
+        }
+        finally
+        {
+            blocker.Stop();
+        }
     }
 }

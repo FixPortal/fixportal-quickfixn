@@ -211,13 +211,32 @@ public class ThreadedSocketAcceptor : IAcceptor
                     int descriptors = _socketDescriptorForAddress.Count;
                     AcceptorSocketDescriptor descriptor = GetAcceptorSocketDescriptor(dict);
                     bool isNewDescriptor = _socketDescriptorForAddress.Count > descriptors;
-                    Session session;
+                    Session? session = null;
                     try
                     {
                         session = _sessionFactory.Create(sessionId, dict);
+                        descriptor.AcceptSession(session);
+                        _sessions[sessionId] = session;
+
+                        // start SocketReactor if it was created via AddSession call
+                        // and if acceptor is already started
+                        if (IsStarted && !_disposed)
+                        {
+                            descriptor.SocketReactor.Start();
+                        }
                     }
                     catch
                     {
+                        // FP Enhancement: 2026-12-23 — a session whose listener could not start stayed added and
+                        // registered, with its store open, while the caller was told that the add had failed.
+                        if (session is not null)
+                        {
+                            descriptor.RemoveSession(sessionId);
+                            _sessions.Remove(sessionId);
+                            try { session.Dispose(); }
+                            catch (Exception) { /* the error of the creation is the one to report */ }
+                        }
+
                         // FP Enhancement: 2026-12-23 — a descriptor made for a session that was not created has no
                         // sessions and no owner. It started listening at the next Start, and a corrected session for
                         // the same endpoint got its reactor, built with the socket settings of the failed one.
@@ -228,16 +247,6 @@ public class ThreadedSocketAcceptor : IAcceptor
                         }
 
                         throw;
-                    }
-
-                    descriptor.AcceptSession(session);
-                    _sessions[sessionId] = session;
-
-                    // start SocketReactor if it was created via AddSession call
-                    // and if acceptor is already started
-                    if (IsStarted && !_disposed)
-                    {
-                        descriptor.SocketReactor.Start();
                     }
 
                     return true;
@@ -504,16 +513,9 @@ public class ThreadedSocketAcceptor : IAcceptor
         {
             // FP Enhancement: 2026-12-23 — a session that could not be created must not keep its settings. They made
             // every later AddSession for the same ID return false, and RemoveSession could not clear them, because
-            // the session was never added. The entry stays only when the session was added and its listener then
-            // failed to start: RemoveSession clears both in that case.
-            lock (_sync)
-            {
-                if (!_sessions.ContainsKey(sessionId))
-                {
-                    lock (_settings)
-                        _settings.Remove(sessionId);
-                }
-            }
+            // the session was never added.
+            lock (_settings)
+                _settings.Remove(sessionId);
 
             throw;
         }
