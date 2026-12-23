@@ -210,6 +210,7 @@ public class ThreadedSocketAcceptor : IAcceptor
                     int descriptors = _socketDescriptorForAddress.Count;
                     AcceptorSocketDescriptor descriptor = GetAcceptorSocketDescriptor(dict);
                     bool isNewDescriptor = _socketDescriptorForAddress.Count > descriptors;
+                    bool hadLogger = _logFactoryAdapter?.HasSessionLogger(sessionId) ?? false;
                     Session? session = null;
                     try
                     {
@@ -235,6 +236,12 @@ public class ThreadedSocketAcceptor : IAcceptor
                             try { session.Dispose(); }
                             catch (Exception) { /* the error of the creation is the one to report */ }
                         }
+
+                        // FP Enhancement: 2026-12-23 — the log this attempt opened stayed open, and a corrected session
+                        // with the same ID went on using it, whatever its own log settings. A log that was open before
+                        // is kept: a session removed earlier with the same ID may still write to it.
+                        if (!hadLogger)
+                            _logFactoryAdapter?.ReleaseSessionLogger(sessionId);
 
                         // FP Enhancement: 2026-12-23 — a descriptor made for a session that was not created has no
                         // sessions and no owner. It started listening at the next Start, and a corrected session for

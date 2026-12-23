@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using QuickFix;
 using QuickFix.Logger;
@@ -458,6 +459,66 @@ BeginString = FIX.4.4
                 "a corrected session with the same ID was refused");
             Assert.That(Session.LookupSession(id), Is.Not.Null, "the corrected session cannot be looked up");
         });
+    }
+
+    // Settings that log to the given folder; bad: with a value that is refused after the session was constructed.
+    private static SettingsDictionary LogTo(string path, bool bad = false)
+    {
+        var dict = new SettingsDictionary();
+        dict.SetString(SessionSettings.FILE_LOG_PATH, path);
+        if (bad)
+            dict.SetString(SessionSettings.CHECK_LATENCY, "maybe");
+        return dict;
+    }
+
+    [Test]
+    public void AddSessionThatThrowsClosesTheLogItOpened()
+    {
+        SessionSettings settings = TwoSessions();
+        using var acceptor = new ThreadedSocketAcceptor(
+            new NullApplication(), new MemoryStoreFactory(), settings, new FileLogFactory(settings));
+        var id = new SessionID("FIX.4.4", "ctorleak", "logged");
+        // Two folders that only this run of this test writes to.
+        string first = Path.Combine(CtorLeakDir, Guid.NewGuid().ToString("N"));
+        string second = Path.Combine(CtorLeakDir, Guid.NewGuid().ToString("N"));
+
+        Assert.That(() => acceptor.AddSession(id, LogTo(first, bad: true)), Throws.TypeOf<ConfigError>());
+
+        Assert.Multiple(() =>
+        {
+            string[] logs = Directory.GetFiles(first);
+            Assert.That(logs, Is.Not.Empty, "the failed session wrote no log");
+            foreach (string log in logs)
+            {
+                Assert.That(
+                    () => new FileStream(log, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose(),
+                    Throws.Nothing,
+                    $"{Path.GetFileName(log)} of the failed session is still open");
+            }
+
+            Assert.That(acceptor.AddSession(id, LogTo(second)), Is.True, "the corrected session was refused");
+            Assert.That(File.Exists(Path.Combine(second, FileLog.Prefix(id) + ".event.current.log")), Is.True,
+                "the corrected session does not log to the folder in its settings");
+        });
+    }
+
+    [Test]
+    public void AddSessionThatThrowsKeepsTheLogOfASessionRemovedEarlier()
+    {
+        SessionSettings settings = TwoSessions();
+        using var acceptor = new ThreadedSocketAcceptor(
+            new NullApplication(), new MemoryStoreFactory(), settings, new FileLogFactory(settings));
+        var id = new SessionID("FIX.4.4", "ctorleak", "relogged");
+        string dir = Path.Combine(CtorLeakDir, Guid.NewGuid().ToString("N"));
+
+        Assert.That(acceptor.AddSession(id, LogTo(dir)), Is.True);
+        ILogger log = Session.LookupSession(id)!.Log;
+        Assert.That(acceptor.RemoveSession(id, true), Is.True);
+        Assert.That(() => acceptor.AddSession(id, LogTo(dir, bad: true)), Throws.TypeOf<ConfigError>());
+
+        // The acceptor keeps the log of a removed session open, and a thread of its last connection may still use it.
+        Assert.That(() => log.Log(LogLevel.Information, "after the failed add"), Throws.Nothing,
+            "the failed add closed the log of the session that was removed before it");
     }
 
     // The settings a listener was built with. Nothing public shows them.
