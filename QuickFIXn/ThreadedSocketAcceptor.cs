@@ -124,11 +124,14 @@ public class ThreadedSocketAcceptor : IAcceptor
             // this constructor it would run a subclass's override before the subclass's own constructor.
             // The session whose creation failed is not in _sessions: SessionFactory.Create and the Session
             // constructor release it themselves.
-            // shortcut: a session whose Dispose throws stops this release, so the sessions after it stay open;
-            // release each session under its own guard if a store that can fail on Dispose is ever used.
             try
             {
-                DisposeSessions();
+                foreach (Session session in _sessions.Values)
+                {
+                    try { session.Dispose(); }
+                    catch (Exception) { /* the sessions after this one, and the logs, are still released */ }
+                }
+
                 _sessions.Clear();
                 _logFactoryAdapter?.Dispose();
             }

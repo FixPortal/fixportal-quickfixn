@@ -2721,12 +2721,22 @@ public partial class Session : IDisposable
             return;
         if (disposing)
         {
-            _state.Dispose();
-            lock (Sessions)
+            // FP Enhancement: 2026-12-23 — a store that fails to close must not leave the session registered. Its
+            // owner has let go of it, so nothing would unregister it later. The exception still reaches the caller.
+            try
             {
-                // FP Enhancement: 2026-12-18 - Late disposal must not unregister the successor.
-                if (Sessions.TryGetValue(SessionID, out var current) && ReferenceEquals(current, this))
-                    Sessions.Remove(SessionID);
+                _state.Dispose();
+            }
+            finally
+            {
+                lock (Sessions)
+                {
+                    // FP Enhancement: 2026-12-18 - Late disposal must not unregister the successor.
+                    if (Sessions.TryGetValue(SessionID, out var current) && ReferenceEquals(current, this))
+                        Sessions.Remove(SessionID);
+                }
+
+                Disposed = true;
             }
         }
         Disposed = true;
