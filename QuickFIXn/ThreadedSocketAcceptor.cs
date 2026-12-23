@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using Microsoft.Extensions.Logging;
 using QuickFix.Logger;
@@ -126,12 +127,7 @@ public class ThreadedSocketAcceptor : IAcceptor
             // constructor release it themselves.
             try
             {
-                foreach (Session session in _sessions.Values)
-                {
-                    try { session.Dispose(); }
-                    catch (Exception) { /* the sessions after this one, and the logs, are still released */ }
-                }
-
+                _ = DisposeSessions(); // a failure to close a session is not reported, like the rest of this release
                 _sessions.Clear();
                 _logFactoryAdapter?.Dispose();
             }
@@ -376,12 +372,18 @@ public class ThreadedSocketAcceptor : IAcceptor
         }
     }
 
-    private void DisposeSessions()
+    // FP Enhancement: 2026-12-23 — a session that fails to close no longer keeps the sessions after it open and
+    // registered. Returns the first failure, for the caller to throw again when the rest of its release is done.
+    private ExceptionDispatchInfo? DisposeSessions()
     {
+        ExceptionDispatchInfo? firstFailure = null;
         foreach (var session in _sessions.Values)
         {
-            session.Dispose();
+            try { session.Dispose(); }
+            catch (Exception e) { firstFailure ??= ExceptionDispatchInfo.Capture(e); }
         }
+
+        return firstFailure;
     }
 
     #endregion
@@ -595,12 +597,14 @@ public class ThreadedSocketAcceptor : IAcceptor
                 // CreateSession/RemoveSession (which lock _sync) cannot mutate _sessions
                 // mid-enumeration. Stop() is invoked outside the lock — the acceptor lock is
                 // non-reentrant and Stop() takes it internally.
+                ExceptionDispatchInfo? firstFailure;
                 lock (_sync)
                 {
-                    DisposeSessions();
+                    firstFailure = DisposeSessions();
                     _sessions.Clear();
                 }
                 _logFactoryAdapter?.Dispose();
+                firstFailure?.Throw();
             }
         }
         catch (ObjectDisposedException)
