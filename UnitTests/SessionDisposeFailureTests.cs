@@ -35,6 +35,7 @@ public class SessionDisposeFailureTests
             dispose.Should().Throw<InvalidOperationException>().Which.Should().BeSameAs(Failure);
             session.Disposed.Should().BeTrue("the owner has disposed the session, whatever its store did");
             Session.LookupSession(id).Should().BeNull("a disposed session must not stay registered");
+            dispose.Should().NotThrow("a second Dispose does not try to close the store again");
         }
     }
 }
