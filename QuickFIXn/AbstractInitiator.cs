@@ -1,6 +1,7 @@
 using System.Threading;
 using System.Collections.Generic;
 using System;
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging;
 using QuickFix.Logger;
 using QuickFix.Store;
@@ -391,8 +392,14 @@ public abstract class AbstractInitiator : IInitiator
             {
                 _thread = null;
 
+                // FP Enhancement: 2026-12-23 — a session that fails to close no longer keeps the sessions after it
+                // open and registered, nor the state below as it was. The first failure is thrown again at the end.
+                ExceptionDispatchInfo? firstFailure = null;
                 foreach (Session s in _sessions.Values)
-                    s.Dispose();
+                {
+                    try { s.Dispose(); }
+                    catch (Exception e) { firstFailure ??= ExceptionDispatchInfo.Capture(e); }
+                }
 
                 _sessions.Clear();
                 _sessionIDs.Clear();
@@ -407,6 +414,7 @@ public abstract class AbstractInitiator : IInitiator
                 // completion remains safe: its _removing.Remove is a no-op and its settings
                 // detach is ReferenceEquals-guarded against a same-ID replacement.
                 _removing.Clear();
+                firstFailure?.Throw();
             }
         }
     }
@@ -669,9 +677,20 @@ public abstract class AbstractInitiator : IInitiator
         lock (_lifecycleSync)
         {
             if (_disposed) return;
-            this.Stop();
-            _logFactoryAdapter?.Dispose();
-            _disposed = true;
+            try
+            {
+                this.Stop();
+            }
+            finally
+            {
+                // FP Enhancement: 2026-12-23 — a Stop that fails after it has stopped the initiator, for example
+                // because a store fails to close, left the logs open. Only a second Dispose closed them.
+                if (IsStopped)
+                {
+                    _logFactoryAdapter?.Dispose();
+                    _disposed = true;
+                }
+            }
         }
     }
 
