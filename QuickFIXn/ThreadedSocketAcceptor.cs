@@ -246,7 +246,8 @@ public class ThreadedSocketAcceptor : IAcceptor
                         // FP Enhancement: 2026-12-23 — a descriptor made for a session that was not created has no
                         // sessions and no owner. It started listening at the next Start, and a corrected session for
                         // the same endpoint got its reactor, built with the socket settings of the failed one.
-                        if (isNewDescriptor)
+                        // Not when it has a session after all: Application.OnCreate can add one while this one is created.
+                        if (isNewDescriptor && descriptor.GetAcceptedSessions().Count == 0)
                         {
                             descriptor.SocketReactor.Shutdown();
                             _socketDescriptorForAddress.Remove(descriptor.Address);

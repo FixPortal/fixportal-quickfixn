@@ -561,6 +561,47 @@ BeginString = FIX.4.4
         });
     }
 
+    private sealed class OnCreateCallbackApplication(Action<SessionID> onCreate) : NullApplication, IApplication
+    {
+        void IApplication.OnCreate(SessionID sessionId) => onCreate(sessionId);
+    }
+
+    [Test]
+    public void AddSessionThatThrowsKeepsAListenerThatAnotherSessionNowUses()
+    {
+        var refused = new SessionID("FIX.4.4", "ctorleak", "refused");
+        var nested = new SessionID("FIX.4.4", "ctorleak", "nested");
+        // An address no other session listens on. Nothing binds it: the acceptor is not started.
+        var endPoint = new IPEndPoint(IPAddress.Parse("127.0.0.2"), 0);
+        SettingsDictionary OnTheAddress()
+        {
+            var dict = new SettingsDictionary();
+            dict.SetString(SessionSettings.SOCKET_ACCEPT_HOST, endPoint.Address.ToString());
+            return dict;
+        }
+
+        // While the first session is created, the application adds a second one on the same address. Then it
+        // refuses the first.
+        ThreadedSocketAcceptor? acceptor = null;
+        var app = new OnCreateCallbackApplication(id =>
+        {
+            if (!id.Equals(refused))
+                return;
+            acceptor!.AddSession(nested, OnTheAddress());
+            throw new InvalidOperationException("OnCreate refused");
+        });
+        using (acceptor = new ThreadedSocketAcceptor(app, new MemoryStoreFactory(), TwoSessions(), new NullLogFactory()))
+        {
+            Assert.That(() => acceptor.AddSession(refused, OnTheAddress()), Throws.InvalidOperationException);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(acceptor.GetSessionIDs(), Does.Contain(nested), "the second session was not added");
+                Assert.That(acceptor.EndPoints(), Does.Contain(endPoint), "the listener of the second session was dropped");
+            });
+        }
+    }
+
     [Test]
     public void AddSessionWhoseListenerCannotStartAddsNothing()
     {
