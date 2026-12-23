@@ -561,17 +561,25 @@ public class ThreadedSocketAcceptor : IAcceptor
                 }
 
                 _sessions.Remove(sessionId);
-                session.Dispose();
-                lock (_settings)
-                    _settings.Remove(sessionId);
-
-                // The removed session was the last one on its port: shut the reactor down and drop
-                // the descriptor, so the port is released and a later AddSession on it builds a fresh
-                // descriptor + reactor. Done after the loop to avoid mutating the dictionary mid-iteration.
-                if (emptiedDescriptor is not null)
+                try
                 {
-                    emptiedDescriptor.SocketReactor.Shutdown();
-                    _socketDescriptorForAddress.Remove(emptiedDescriptor.Address);
+                    session.Dispose();
+                }
+                finally
+                {
+                    // FP Enhancement: 2026-12-23 — also when the session fails to close. Its settings made every
+                    // later AddSession for the ID return false, and a listener only it used went on accepting.
+                    lock (_settings)
+                        _settings.Remove(sessionId);
+
+                    // The removed session was the last one on its port: shut the reactor down and drop
+                    // the descriptor, so the port is released and a later AddSession on it builds a fresh
+                    // descriptor + reactor. Done after the loop to avoid mutating the dictionary mid-iteration.
+                    if (emptiedDescriptor is not null)
+                    {
+                        emptiedDescriptor.SocketReactor.Shutdown();
+                        _socketDescriptorForAddress.Remove(emptiedDescriptor.Address);
+                    }
                 }
             }
             return true;
