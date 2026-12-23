@@ -247,12 +247,22 @@ BeginString = FIX.4.4
                 Assert.That(
                     error!.InnerException?.Message,
                     Does.Contain(inConstructor ? "OnCreate refused" : "CheckLatency"));
+                AssertGone(app.Created);
             });
         }
         finally
         {
             DisposeLeftovers(app.Created, bad);
         }
+    }
+
+    // A session whose store failed to close is still unregistered and marked disposed.
+    private static void AssertGone(Session? session)
+    {
+        Assert.That(session, Is.Not.Null, "no session was created");
+        Assert.That(session?.Disposed, Is.True, "the session whose release failed is not marked disposed");
+        Assert.That(session is null ? null : Session.LookupSession(session.SessionID), Is.Null,
+            "the session whose release failed is still registered");
     }
 
     [Test]
@@ -271,11 +281,65 @@ BeginString = FIX.4.4
             {
                 Assert.That(store.DisposeFailed, Is.True, "the release was not attempted");
                 Assert.That(error!.InnerException, Is.SameAs(failing.Failure));
+                AssertGone(failing.FirstSession);
             });
         }
         finally
         {
             DisposeLeftovers(failing.FirstSession, settings);
+        }
+    }
+
+    // The first session gets a store whose Dispose fails, the second a store from the inner factory, the third
+    // none: the acceptor's constructor then has two sessions to release, and the first release throws.
+    private sealed class ThirdCreateFailsStoreFactory(IMessageStore first, IMessageStoreFactory inner)
+        : IMessageStoreFactory
+    {
+        private readonly List<SessionID> _ids = [];
+
+        public Session? First { get; private set; }
+        public Session? Second { get; private set; }
+
+        public IMessageStore Create(SessionID sessionId)
+        {
+            _ids.Add(sessionId);
+            if (_ids.Count == 1)
+                return first;
+            if (_ids.Count == 2)
+                return inner.Create(sessionId);
+
+            First = Session.LookupSession(_ids[0]);
+            Second = Session.LookupSession(_ids[1]);
+            throw new IOException("store unavailable");
+        }
+    }
+
+    [Test]
+    public void ConstructorFailureReleasesTheRestWhenOneReleaseFails()
+    {
+        SessionSettings settings = TwoSessions();
+        settings.Set(new SessionID("FIX.4.4", "ctorleak", "three"), new SettingsDictionary());
+        var store = new FirstDisposeFailsStore();
+        var failing = new ThirdCreateFailsStoreFactory(store, new FileStoreFactory(settings));
+
+        try
+        {
+            Assert.Throws<ConfigError>(() =>
+                new ThreadedSocketAcceptor(new NullApplication(), failing, settings, new FileLogFactory(settings)));
+            Assert.That(failing.Second, Is.Not.Null, "the constructor did not create two sessions before it failed");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(store.DisposeFailed, Is.True, "the first release did not fail");
+                AssertGone(failing.First);
+                // Every file in the folder: the second session's store, and the logs of all the sessions.
+                AssertNothingLeftBehind(failing.Second!, settings);
+            });
+        }
+        finally
+        {
+            DisposeLeftovers(failing.First, settings);
+            failing.Second?.Dispose();
         }
     }
 
