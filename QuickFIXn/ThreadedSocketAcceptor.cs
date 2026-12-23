@@ -117,6 +117,24 @@ public class ThreadedSocketAcceptor : IAcceptor
         }
         catch (Exception e)
         {
+            // FP Enhancement: 2026-12-23 — release the sessions created before the failure. The caller never
+            // receives this acceptor, so nothing else can: they stayed registered, with their stores and logs
+            // open, and on Windows a second acceptor over the same store then failed on the locked files. These
+            // are the release steps of Dispose(true), repeated here because that method is virtual: called from
+            // this constructor it would run a subclass's override before the subclass's own constructor.
+            // shortcut: a session whose own creation failed after it was constructed is not in _sessions, so it
+            // is not released here; SessionFactory.Create has to release it and does not yet.
+            try
+            {
+                DisposeSessions();
+                _sessions.Clear();
+                _logFactoryAdapter?.Dispose();
+            }
+            catch (Exception)
+            {
+                // A failed release must not replace the error that is reported below.
+            }
+
             throw new ConfigError(e.Message, e);
         }
     }
