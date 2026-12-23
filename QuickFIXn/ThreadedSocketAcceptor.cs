@@ -208,8 +208,28 @@ public class ThreadedSocketAcceptor : IAcceptor
                 string connectionType = dict.GetString(SessionSettings.CONNECTION_TYPE);
                 if ("acceptor" == connectionType)
                 {
+                    int descriptors = _socketDescriptorForAddress.Count;
                     AcceptorSocketDescriptor descriptor = GetAcceptorSocketDescriptor(dict);
-                    Session session = _sessionFactory.Create(sessionId, dict);
+                    bool isNewDescriptor = _socketDescriptorForAddress.Count > descriptors;
+                    Session session;
+                    try
+                    {
+                        session = _sessionFactory.Create(sessionId, dict);
+                    }
+                    catch
+                    {
+                        // FP Enhancement: 2026-12-23 — a descriptor made for a session that was not created has no
+                        // sessions and no owner. It started listening at the next Start, and a corrected session for
+                        // the same endpoint got its reactor, built with the socket settings of the failed one.
+                        if (isNewDescriptor)
+                        {
+                            descriptor.SocketReactor.Shutdown();
+                            _socketDescriptorForAddress.Remove(descriptor.Address);
+                        }
+
+                        throw;
+                    }
+
                     descriptor.AcceptSession(session);
                     _sessions[sessionId] = session;
 

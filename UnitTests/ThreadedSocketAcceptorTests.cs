@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Reflection;
 using NUnit.Framework;
 using QuickFix;
 using QuickFix.Logger;
@@ -287,6 +289,7 @@ BeginString = FIX.4.4
             new NullApplication(), new MemoryStoreFactory(), settings, new NullLogFactory());
         var id = new SessionID("FIX.4.4", "ctorleak", "added");
         HashSet<SessionID> before = settings.GetSessions();
+        List<IPEndPoint> endPoints = [.. acceptor.EndPoints()];
 
         var bad = new SettingsDictionary();
         if (afterConstruction)
@@ -307,10 +310,51 @@ BeginString = FIX.4.4
         {
             Assert.That(settings.GetSessions(), Is.EquivalentTo(before), "the settings of the failed session were kept");
             Assert.That(Session.LookupSession(id), Is.Null, "the failed session is still registered");
+            Assert.That(acceptor.EndPoints(), Is.EquivalentTo(endPoints), "the listener the other sessions use is gone");
             // The defaults give a new dictionary everything a session needs.
             Assert.That(acceptor.AddSession(id, new SettingsDictionary()), Is.True,
                 "a corrected session with the same ID was refused");
             Assert.That(Session.LookupSession(id), Is.Not.Null, "the corrected session cannot be looked up");
+        });
+    }
+
+    // The settings a listener was built with. Nothing public shows them.
+    private static SocketSettings ListenerSettings(ThreadedSocketAcceptor acceptor, IPEndPoint endPoint)
+    {
+        var descriptors = (Dictionary<IPEndPoint, AcceptorSocketDescriptor>)typeof(ThreadedSocketAcceptor)
+            .GetField("_socketDescriptorForAddress", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(acceptor)!;
+        return (SocketSettings)typeof(ThreadedSocketReactor)
+            .GetField("_socketSettings", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(descriptors[endPoint].SocketReactor)!;
+    }
+
+    [Test]
+    public void AddSessionThatThrowsOnANewEndPointLeavesNoListener()
+    {
+        SessionSettings settings = TwoSessions();
+        using var acceptor = new ThreadedSocketAcceptor(
+            new NullApplication(), new MemoryStoreFactory(), settings, new NullLogFactory());
+        var id = new SessionID("FIX.4.4", "ctorleak", "added");
+        // An address no other session listens on. Nothing binds it: the acceptor is not started.
+        var endPoint = new IPEndPoint(IPAddress.Parse("127.0.0.2"), 0);
+        List<IPEndPoint> before = [.. acceptor.EndPoints()];
+
+        var bad = new SettingsDictionary();
+        bad.SetString(SessionSettings.SOCKET_ACCEPT_HOST, endPoint.Address.ToString());
+        bad.SetString(SessionSettings.CHECK_LATENCY, "maybe");
+        Assert.That(() => acceptor.AddSession(id, bad), Throws.TypeOf<ConfigError>());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(acceptor.EndPoints(), Is.EquivalentTo(before), "the listener of the failed session was kept");
+
+            var corrected = new SettingsDictionary();
+            corrected.SetString(SessionSettings.SOCKET_ACCEPT_HOST, endPoint.Address.ToString());
+            corrected.SetString(SessionSettings.SOCKET_NODELAY, "N");
+            Assert.That(acceptor.AddSession(id, corrected), Is.True, "the corrected session was refused");
+            Assert.That(ListenerSettings(acceptor, endPoint).SocketNodelay, Is.False,
+                "the corrected session listens with the socket settings of the failed one");
         });
     }
 }
