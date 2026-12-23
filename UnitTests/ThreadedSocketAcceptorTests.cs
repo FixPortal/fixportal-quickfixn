@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
 using NUnit.Framework;
 using QuickFix;
@@ -199,5 +200,31 @@ BeginString = FIX.4.4
         {
             DisposeLeftovers(failing, settings);
         }
+    }
+
+    [Test]
+    public void AddSessionThatThrowsCanBeAddedAgain()
+    {
+        SessionSettings settings = TwoSessions();
+        using var acceptor = new ThreadedSocketAcceptor(
+            new NullApplication(), new MemoryStoreFactory(), settings, new NullLogFactory());
+        var id = new SessionID("FIX.4.4", "ctorleak", "added");
+        HashSet<SessionID> before = settings.GetSessions();
+
+        // A dictionary file that does not exist: the session is refused before it is constructed.
+        var bad = new SettingsDictionary();
+        bad.SetString(SessionSettings.USE_DATA_DICTIONARY, "Y");
+        bad.SetString(SessionSettings.DATA_DICTIONARY, Path.Combine(CtorLeakDir, "no-such-dictionary.xml"));
+
+        Assert.That(() => acceptor.AddSession(id, bad), Throws.InstanceOf<IOException>());
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(settings.GetSessions(), Is.EquivalentTo(before), "the settings of the failed session were kept");
+            // The defaults give a new dictionary everything a session needs.
+            Assert.That(acceptor.AddSession(id, new SettingsDictionary()), Is.True,
+                "a corrected session with the same ID was refused");
+            Assert.That(Session.LookupSession(id), Is.Not.Null, "the corrected session cannot be looked up");
+        });
     }
 }
