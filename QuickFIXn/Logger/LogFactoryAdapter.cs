@@ -35,6 +35,23 @@ internal class LogFactoryAdapter : IQuickFixLoggerFactory, IDisposable
         }
     }
 
+    // FP Enhancement: 2026-12-23 — for an acceptor that releases the logger of a session it could not create.
+    internal bool HasSessionLogger(SessionID sessionId)
+    {
+        lock (_dictionaryLock)
+            return _loggers.ContainsKey(sessionId);
+    }
+
+    internal void ReleaseSessionLogger(SessionID sessionId)
+    {
+        ILogger? logger;
+        lock (_dictionaryLock)
+            _loggers.Remove(sessionId, out logger);
+
+        try { (logger as IDisposable)?.Dispose(); }
+        catch { /* as in Dispose below */ }
+    }
+
     public ILogger CreateNonSessionLogger<T>() => _nonSessionLogger.Value;
 
     public void Dispose()
