@@ -210,7 +210,6 @@ public class ThreadedSocketAcceptor : IAcceptor
                     int descriptors = _socketDescriptorForAddress.Count;
                     AcceptorSocketDescriptor descriptor = GetAcceptorSocketDescriptor(dict);
                     bool isNewDescriptor = _socketDescriptorForAddress.Count > descriptors;
-                    bool hadLogger = _logFactoryAdapter?.HasSessionLogger(sessionId) ?? false;
                     Session? session = null;
                     try
                     {
@@ -238,10 +237,10 @@ public class ThreadedSocketAcceptor : IAcceptor
                         }
 
                         // FP Enhancement: 2026-12-23 — the log this attempt opened stayed open, and a corrected session
-                        // with the same ID went on using it, whatever its own log settings. A log that was open before
-                        // is kept: a session removed earlier with the same ID may still write to it.
-                        if (!hadLogger)
-                            _logFactoryAdapter?.ReleaseSessionLogger(sessionId);
+                        // with the same ID went on using it, whatever its own log settings.
+                        // FP Enhancement: 2026-12-24 — no log for the ID is open before the attempt: RemoveSession
+                        // now closes the log of the session it removes.
+                        _logFactoryAdapter?.ReleaseSessionLogger(sessionId);
 
                         // FP Enhancement: 2026-12-23 — a descriptor made for a session that was not created has no
                         // sessions and no owner. It started listening at the next Start, and a corrected session for
@@ -601,13 +600,24 @@ public class ThreadedSocketAcceptor : IAcceptor
                     lock (_settings)
                         _settings.Remove(sessionId);
 
-                    // The removed session was the last one on its port: shut the reactor down and drop
-                    // the descriptor, so the port is released and a later AddSession on it builds a fresh
-                    // descriptor + reactor. Done after the loop to avoid mutating the dictionary mid-iteration.
-                    if (emptiedDescriptor is not null)
+                    try
                     {
-                        emptiedDescriptor.SocketReactor.Shutdown();
-                        _socketDescriptorForAddress.Remove(emptiedDescriptor.Address);
+                        // The removed session was the last one on its port: shut the reactor down and drop
+                        // the descriptor, so the port is released and a later AddSession on it builds a fresh
+                        // descriptor + reactor. Done after the loop to avoid mutating the dictionary mid-iteration.
+                        if (emptiedDescriptor is not null)
+                        {
+                            emptiedDescriptor.SocketReactor.Shutdown();
+                            _socketDescriptorForAddress.Remove(emptiedDescriptor.Address);
+                        }
+                    }
+                    finally
+                    {
+                        // FP Enhancement: 2026-12-24 — the log opened for the session through an ILogFactory stayed
+                        // open until the acceptor was disposed, and a later session with the same ID went on using
+                        // it, whatever its own log settings. Closed last: the thread of the session's connection may
+                        // still be ending, and a write it makes to the closed log throws on that thread.
+                        _logFactoryAdapter?.ReleaseSessionLogger(sessionId);
                     }
                 }
             }
