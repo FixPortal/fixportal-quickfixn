@@ -47,6 +47,78 @@ FileLogPath = {LogDir}
         }
     }
 
+    // An initiator whose stop hook throws, after the hook has done its own work.
+    private sealed class FailingHookInitiator(SessionSettings settings, FailingCloseStoreFactory stores, bool inOnStopping)
+        : SocketInitiator(new NullApplication(), stores, settings, new FileLogFactory(settings))
+    {
+        public readonly InvalidOperationException Failure = new("stop hook failed");
+
+        protected override void OnStopping()
+        {
+            base.OnStopping();
+            if (inOnStopping)
+                throw Failure;
+        }
+
+        protected override void OnStop()
+        {
+            base.OnStop();
+            if (!inOnStopping)
+                throw Failure;
+        }
+    }
+
+    // viaDispose: Dispose, which stops the initiator and then closes the logs; otherwise Stop.
+    // inOnStopping: the hook at the start of Stop throws; otherwise OnStop, the hook just before the sessions.
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void StopHookThatThrowsDoesNotKeepTheSessionsOpen(bool viaDispose, bool inOnStopping)
+    {
+        string sender = $"hookfailure-{(viaDispose ? "dispose" : "stop")}-{(inOnStopping ? "onstopping" : "onstop")}";
+        SessionSettings settings = ThreeSessions(sender);
+        var stores = new FailingCloseStoreFactory(failures: 0);
+        var initiator = new FailingHookInitiator(settings, stores, inOnStopping);
+        initiator.Start();
+        List<Session> sessions = [.. settings.GetSessions().Select(id => Session.LookupSession(id)!)];
+
+        try
+        {
+            Exception? thrown = Assert.Catch(() =>
+            {
+                if (viaDispose)
+                    initiator.Dispose();
+                else
+                    initiator.Stop(true);
+            });
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(thrown, Is.SameAs(initiator.Failure), "the caller did not get the failure of the hook");
+                Assert.That(sessions.Select(session => session.Disposed), Has.All.True, "a session was not disposed");
+                Assert.That(sessions.Select(session => Session.LookupSession(session.SessionID)), Has.All.Null,
+                    "a session is still registered");
+                Assert.That(stores.Stores.Select(store => store.Closed), Has.All.True, "a store was not closed");
+                Assert.That(initiator.GetSessionIDs(), Is.Empty, "the initiator still has its sessions");
+                Assert.That(initiator.IsStopped, Is.True, "the initiator does not count as stopped");
+                if (viaDispose)
+                    AssertNoLogIsOpen(sender, "after the Dispose that threw");
+                else
+                    Assert.That(() => initiator.Stop(true), Throws.Nothing, "a second Stop threw");
+
+                Assert.That(initiator.Dispose, Throws.Nothing, "a Dispose after the failure threw");
+                AssertNoLogIsOpen(sender, "after the last Dispose");
+            });
+        }
+        finally
+        {
+            // When a leak is present, keep it from outliving the test that found it.
+            foreach (Session session in sessions)
+                session.Dispose();
+        }
+    }
+
     // false: Stop. true: Dispose, which stops the initiator and then closes the logs.
     [TestCase(false)]
     [TestCase(true)]

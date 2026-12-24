@@ -351,7 +351,13 @@ public abstract class AbstractInitiator : IInitiator
             // OnStop(), which runs after the logout sweep, the grace wait and the disconnect
             // sweep below — a pending connection completing in that window could still activate
             // and send a Logon from an engine that is shutting down.
-            OnStopping();
+            // FP Enhancement: 2026-12-24 — a subclass's OnStopping or OnStop that throws no longer ends the Stop
+            // before the sessions. After OnStop the initiator already counted as stopped, so a later Stop did
+            // nothing and Dispose closed the logs only; after OnStopping every later Stop and Dispose threw
+            // again. The sessions stayed open and registered either way. The first failure is thrown at the end.
+            ExceptionDispatchInfo? firstFailure = null;
+            try { OnStopping(); }
+            catch (Exception e) { firstFailure = ExceptionDispatchInfo.Capture(e); }
 
             lock (_sync)
             {
@@ -383,7 +389,8 @@ public abstract class AbstractInitiator : IInitiator
             }
 
             IsStopped = true;
-            OnStop();
+            try { OnStop(); }
+            catch (Exception e) { firstFailure ??= ExceptionDispatchInfo.Capture(e); }
 
             // Give OnStop() time to finish its business
             _thread?.Join(5000);
@@ -394,7 +401,6 @@ public abstract class AbstractInitiator : IInitiator
 
                 // FP Enhancement: 2026-12-23 — a session that fails to close no longer keeps the sessions after it
                 // open and registered, nor the state below as it was. The first failure is thrown again at the end.
-                ExceptionDispatchInfo? firstFailure = null;
                 foreach (Session s in _sessions.Values)
                 {
                     try { s.Dispose(); }
