@@ -23,6 +23,8 @@ public class ThreadedSocketAcceptor : IAcceptor
     private readonly Dictionary<IPEndPoint, AcceptorSocketDescriptor> _socketDescriptorForAddress = new();
     private readonly SessionFactory _sessionFactory;
     private bool _disposed = false;
+    // Set when Dispose begins and read under _sync: from then on nothing may be started or added.
+    private bool _disposing = false;
     private readonly object _sync = new();
     private readonly IQuickFixLoggerFactory _qfLoggerFactory;
     private readonly LogFactoryAdapter? _logFactoryAdapter;
@@ -408,11 +410,12 @@ public class ThreadedSocketAcceptor : IAcceptor
 
     public void Start()
     {
-        if (_disposed)
-            throw new ObjectDisposedException(GetType().Name);
-
         lock (_sync)
         {
+            // FP Enhancement: 2026-12-24 — checked under _sync, which Dispose holds while it releases. A Start that came
+            // in during a Dispose bound every listener on an acceptor that nothing could stop or dispose any more.
+            ObjectDisposedException.ThrowIf(_disposing, this);
+
             if (!IsStarted)
             {
                 LogonAllSessions();
@@ -531,6 +534,17 @@ public class ThreadedSocketAcceptor : IAcceptor
     /// <returns>true if session added successfully, false if session already exists or is not an acceptor</returns>
     public bool AddSession(SessionID sessionId, SettingsDictionary dict)
     {
+        // FP Enhancement: 2026-12-24 — an add that came in during or after a Dispose created a session, store and log
+        // that nothing released. _sync before _settings, the order RemoveSession takes them in.
+        lock (_sync)
+        {
+            ObjectDisposedException.ThrowIf(_disposing, this);
+            return AddSessionUnderLock(sessionId, dict);
+        }
+    }
+
+    private bool AddSessionUnderLock(SessionID sessionId, SettingsDictionary dict)
+    {
         lock (_settings)
             if (!_settings.Has(sessionId)) // session won't be in settings if ad-hoc creation after startup
                 _settings.Set(sessionId, dict); // need to to this here to merge in default config settings
@@ -635,35 +649,39 @@ public class ThreadedSocketAcceptor : IAcceptor
     protected virtual void Dispose(bool disposing)
     {
         if(_disposed) { return; }
-        try
+        if (!disposing)
         {
-            if (disposing)
+            _disposed = true;
+            return;
+        }
+
+        // _sync is held for the whole release, so that a Start or AddSession on another thread waits for it and is then
+        // refused. CreateSession and RemoveSession cannot change _sessions while it is enumerated either.
+        lock (_sync)
+        {
+            if (_disposed) { return; }
+            _disposing = true;
+            try
             {
                 // FP Enhancement: 2026-12-24 — a Stop that throws no longer keeps the sessions and the logs open. The
                 // finally below marks the acceptor disposed, so a second Dispose did not release them either.
                 ExceptionDispatchInfo? firstFailure = null;
                 try { Stop(); }
                 catch (Exception e) { firstFailure = ExceptionDispatchInfo.Capture(e); }
-                // Take _sync around the session-collection teardown so a concurrent
-                // CreateSession/RemoveSession (which lock _sync) cannot mutate _sessions
-                // mid-enumeration.
-                lock (_sync)
-                {
-                    ExceptionDispatchInfo? closeFailure = DisposeSessions();
-                    firstFailure ??= closeFailure;
-                    _sessions.Clear();
-                }
+                ExceptionDispatchInfo? closeFailure = DisposeSessions();
+                firstFailure ??= closeFailure;
+                _sessions.Clear();
                 _logFactoryAdapter?.Dispose();
                 firstFailure?.Throw();
             }
-        }
-        catch (ObjectDisposedException)
-        {
-            // ignore
-        }
-        finally
-        {
-            _disposed = true;
+            catch (ObjectDisposedException)
+            {
+                // ignore
+            }
+            finally
+            {
+                _disposed = true;
+            }
         }
     }
     /// <summary>
