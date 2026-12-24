@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
@@ -507,22 +508,64 @@ BeginString = FIX.4.4
     }
 
     [Test]
-    public void AddSessionThatThrowsKeepsTheLogOfASessionRemovedEarlier()
+    public void RemoveSessionClosesTheLogAndASessionAddedAgainLogsWhereItsOwnSettingsSay()
     {
         SessionSettings settings = TwoSessions();
         using var acceptor = new ThreadedSocketAcceptor(
             new NullApplication(), new MemoryStoreFactory(), settings, new FileLogFactory(settings));
         var id = new SessionID("FIX.4.4", "ctorleak", "relogged");
-        string dir = Path.Combine(CtorLeakDir, Guid.NewGuid().ToString("N"));
+        // Two folders that only this run of this test writes to.
+        string first = Path.Combine(CtorLeakDir, Guid.NewGuid().ToString("N"));
+        string second = Path.Combine(CtorLeakDir, Guid.NewGuid().ToString("N"));
 
-        Assert.That(acceptor.AddSession(id, LogTo(dir)), Is.True);
-        ILogger log = Session.LookupSession(id)!.Log;
+        Assert.That(acceptor.AddSession(id, LogTo(first)), Is.True);
+        ILogger removed = Session.LookupSession(id)!.Log;
         Assert.That(acceptor.RemoveSession(id, true), Is.True);
-        Assert.That(() => acceptor.AddSession(id, LogTo(dir, bad: true)), Throws.TypeOf<ConfigError>());
 
-        // The acceptor keeps the log of a removed session open, and a thread of its last connection may still use it.
-        Assert.That(() => log.Log(LogLevel.Information, "after the failed add"), Throws.Nothing,
-            "the failed add closed the log of the session that was removed before it");
+        Assert.Multiple(() =>
+        {
+            // A file log that is closed refuses the write.
+            Assert.That(() => removed.Log(LogLevel.Information, "after the removal"),
+                Throws.TypeOf<ObjectDisposedException>(), "the log of the removed session is still open");
+            Assert.That(acceptor.AddSession(id, LogTo(second)), Is.True, "the session could not be added again");
+            Assert.That(File.Exists(Path.Combine(second, FileLog.Prefix(id) + ".event.current.log")), Is.True,
+                "the session that was added again does not log to the folder in its settings");
+        });
+    }
+
+    // The thread of the removed session's connection ends after the removal, when the log is already closed. Nothing
+    // above that thread catches: an exception that left it would end the test host.
+    [Test]
+    public void RemoveSessionOfAConnectedSessionClosesItsLogAndItsConnection()
+    {
+        SessionSettings settings = TwoSessions();
+        using var acceptor = new ThreadedSocketAcceptor(
+            new NullApplication(), new MemoryStoreFactory(), settings, new FileLogFactory(settings));
+        acceptor.Start();
+        SessionID id = settings.GetSessions().First();
+        ILogger log = Session.LookupSession(id)!.Log;
+        using var client = new TcpClient { ReceiveTimeout = 20_000 };
+        client.Connect((IPEndPoint)Reactors(acceptor).Single().Listener.LocalEndpoint);
+        NetworkStream stream = client.GetStream();
+        var buffer = new byte[4096];
+        stream.Write(Encoding.ASCII.GetBytes(LogonTo(id)));
+        // The answer shows that the acceptor has a thread for this connection, and that the session uses it.
+        Assert.That(stream.Read(buffer), Is.Positive, "the acceptor did not answer the logon");
+
+        Assert.That(acceptor.RemoveSession(id, true), Is.True);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(() => log.Log(LogLevel.Information, "after the removal"),
+                Throws.TypeOf<ObjectDisposedException>(), "the log of the removed session is still open");
+            // Closing the connection is the last thing its thread does. A read that times out throws.
+            Assert.That(
+                () =>
+                {
+                    while (stream.Read(buffer) > 0) { }
+                },
+                Throws.Nothing, "the connection of the removed session was left open");
+        });
     }
 
     // The settings a listener was built with. Nothing public shows them.
@@ -699,16 +742,22 @@ BeginString = FIX.4.4
         }
     }
 
+    // The Logon that the peer of the session sends.
+    private static string LogonTo(SessionID id)
+    {
+        var logon = new QuickFix.FIX44.Logon(new EncryptMethod(0), new HeartBtInt(30));
+        logon.Header.SetField(new SenderCompID(id.TargetCompID));
+        logon.Header.SetField(new TargetCompID(id.SenderCompID));
+        logon.Header.SetField(new MsgSeqNum(1));
+        logon.Header.SetField(new SendingTime(DateTime.UtcNow));
+        return logon.ConstructString();
+    }
+
     // Logs the session on as its peer would, without a connection.
     private static void LogOn(Session session)
     {
         session.SetResponder(new SessionTestSupport.MockResponder());
-        var logon = new QuickFix.FIX44.Logon(new EncryptMethod(0), new HeartBtInt(30));
-        logon.Header.SetField(new SenderCompID(session.SessionID.TargetCompID));
-        logon.Header.SetField(new TargetCompID(session.SessionID.SenderCompID));
-        logon.Header.SetField(new MsgSeqNum(1));
-        logon.Header.SetField(new SendingTime(DateTime.UtcNow));
-        session.Next(logon.ConstructString());
+        session.Next(LogonTo(session.SessionID));
         Assert.That(session.IsLoggedOn, Is.True, "the session did not log on");
     }
 
