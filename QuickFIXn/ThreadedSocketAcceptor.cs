@@ -23,7 +23,8 @@ public class ThreadedSocketAcceptor : IAcceptor
     private readonly Dictionary<IPEndPoint, AcceptorSocketDescriptor> _socketDescriptorForAddress = new();
     private readonly SessionFactory _sessionFactory;
     private bool _disposed = false;
-    // Set when Dispose begins and read under _sync: from then on nothing may be started or added.
+    // Set when Dispose begins and read under _sync: from then on nothing may be started or added. _disposed is read
+    // with it, because Dispose(false), which a subclass can call, sets only that one.
     private bool _disposing = false;
     private readonly object _sync = new();
     private readonly IQuickFixLoggerFactory _qfLoggerFactory;
@@ -420,7 +421,8 @@ public class ThreadedSocketAcceptor : IAcceptor
         {
             // FP Enhancement: 2026-12-24 — checked under _sync, which Dispose holds while it releases. A Start that came
             // in during a Dispose bound every listener on an acceptor that nothing could stop or dispose any more.
-            ObjectDisposedException.ThrowIf(_disposing, this);
+            if (_disposing || _disposed)
+                throw new ObjectDisposedException(GetType().Name);
 
             if (!IsStarted)
             {
@@ -544,7 +546,8 @@ public class ThreadedSocketAcceptor : IAcceptor
         // that nothing released. _sync before _settings, the order RemoveSession takes them in.
         lock (_sync)
         {
-            ObjectDisposedException.ThrowIf(_disposing, this);
+            if (_disposing || _disposed)
+                throw new ObjectDisposedException(GetType().Name);
             return AddSessionUnderLock(sessionId, dict);
         }
     }
@@ -675,7 +678,8 @@ public class ThreadedSocketAcceptor : IAcceptor
                 try { Stop(); }
                 catch (Exception e) { firstFailure = ExceptionDispatchInfo.Capture(e); }
                 // FP Enhancement: 2026-12-24 — Stop leaves the listeners alone when the acceptor does not count as
-                // started, and one can be running then: a failed Start whose own clean-up failed leaves it so.
+                // started. A listener whose own shutdown threw, in the clean-up of a failed Start for example, is then
+                // still half shut down. This completes it.
                 try { ShutdownReactors(); }
                 catch (Exception e) { firstFailure ??= ExceptionDispatchInfo.Capture(e); }
                 ExceptionDispatchInfo? closeFailure = DisposeSessions();
