@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -708,6 +709,8 @@ BeginString = FIX.4.4
         public List<Exception> Thrown { get; } = [];
 
         public volatile bool Fails;
+        /// <summary>How many writes still succeed after Fails is set.</summary>
+        public int Spare;
         private int _open;
 
         /// <summary>The logs that were created and are not closed.</summary>
@@ -729,7 +732,7 @@ BeginString = FIX.4.4
 
             private void Write()
             {
-                if (!_owner.Fails)
+                if (!_owner.Fails || Interlocked.Decrement(ref _owner.Spare) >= 0)
                     return;
                 Exception failure = _owner._newFailure();
                 _owner.Thrown.Add(failure);
@@ -952,7 +955,7 @@ BeginString = FIX.4.4
             public void Dispose()
             {
                 owner.Entered.Set();
-                owner.Release.Wait(TimeSpan.FromSeconds(60));
+                owner.Release.Wait(TimeSpan.FromSeconds(20));
             }
         }
     }
@@ -1022,9 +1025,9 @@ BeginString = FIX.4.4
         finally
         {
             logs.Release.Set();
-            Assert.That(disposing.Join(TimeSpan.FromSeconds(30)), Is.True, "Dispose did not end");
+            Assert.That(disposing.Join(TimeSpan.FromSeconds(20)), Is.True, "Dispose did not end");
             if ((calling.ThreadState & ThreadState.Unstarted) == 0)
-                Assert.That(calling.Join(TimeSpan.FromSeconds(30)), Is.True, "the call did not end");
+                Assert.That(calling.Join(TimeSpan.FromSeconds(20)), Is.True, "the call did not end");
         }
 
         Assert.That(disposeThrown, Is.Null, "Dispose threw");
@@ -1088,26 +1091,82 @@ BeginString = FIX.4.4
         }
     }
 
-    // A Start that fails and cannot shut one of its listeners down leaves a listener running on an acceptor that does
-    // not count as started. The test makes that state by starting the listener itself.
+    // A null entry in a listener's connections makes its shutdown throw, when the log it reports that to throws too.
+    private static ConcurrentDictionary<long, ClientHandlerThread> Connections(ThreadedSocketReactor reactor) =>
+        (ConcurrentDictionary<long, ClientHandlerThread>)typeof(ThreadedSocketReactor)
+            .GetField("_clientThreads", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(reactor)!;
+
+    // A listener whose own shutdown threw stays half shut down, and Stop skips it while the acceptor does not count as
+    // started. No route to that state without forcing it is known: the test forces the listener's shutdown to throw.
     [Test]
-    public void DisposeShutsDownAListenerOfAnAcceptorThatDoesNotCountAsStarted()
+    public void DisposeCompletesTheShutdownOfAListenerLeftHalfShutDown()
     {
-        var acceptor = new ThreadedSocketAcceptor(
-            new NullApplication(), new MemoryStoreFactory(), TwoSessions(), new NullLogFactory());
+        var logs = new FailingLogFactory();
+        var acceptor = new ThreadedSocketAcceptor(new NullApplication(), new MemoryStoreFactory(), TwoSessions(), logs);
         ThreadedSocketReactor reactor = Reactors(acceptor).Single();
         try
         {
             reactor.Start();
-            int port = ((IPEndPoint)reactor.Listener.LocalEndpoint).Port;
+            Connections(reactor)[-1] = null!;
+            logs.Fails = true;
+            Assert.That(reactor.Shutdown, Throws.InstanceOf<IOException>(), "the shutdown did not throw");
+            logs.Fails = false;
+            Connections(reactor).TryRemove(-1, out _);
 
             acceptor.Dispose();
 
-            AssertPortIsFree(port, "the listener is still bound");
+            Assert.That(reactor.ReactorState, Is.EqualTo(ThreadedSocketReactor.State.SHUTDOWN_COMPLETE),
+                "the listener was left half shut down");
         }
         finally
         {
+            logs.Fails = false;
+            Connections(reactor).TryRemove(-1, out _);
             reactor.Shutdown();
+        }
+    }
+
+    [Test]
+    public void StopShutsDownTheListenersAfterOneThatFailsToShutDown()
+    {
+        SessionSettings settings = TwoSessions();
+        foreach (SessionID id in settings.GetSessions())
+            settings.Get(id).SetString(SessionSettings.SOCKET_ACCEPT_PORT, FreePort().ToString());
+        var logs = new FailingLogFactory();
+        var acceptor = new ThreadedSocketAcceptor(new NullApplication(), new MemoryStoreFactory(), settings, logs);
+        List<ThreadedSocketReactor> reactors = [.. Reactors(acceptor)];
+        try
+        {
+            Assert.That(reactors, Has.Count.EqualTo(2), "the sessions do not have a listener each");
+            acceptor.Start();
+            IPEndPoint second = (IPEndPoint)reactors[1].Listener.LocalEndpoint;
+            Connections(reactors[0])[-1] = null!;
+            // The first write is the first listener's report that it cannot stop accepting. The next one, its report
+            // that it cannot shut down, throws.
+            logs.Spare = 1;
+            logs.Fails = true;
+
+            Exception? thrown = Assert.Catch(() => acceptor.Stop(true));
+
+            logs.Fails = false;
+            Connections(reactors[0]).TryRemove(-1, out _);
+            Assert.Multiple(() =>
+            {
+                Assert.That(logs.Thrown, Does.Contain(thrown), "the failure of the listener was not reported");
+                Assert.That(reactors[1].ReactorState, Is.EqualTo(ThreadedSocketReactor.State.SHUTDOWN_COMPLETE),
+                    "the listener after the failing one was not shut down");
+                Assert.That(acceptor.Start, Throws.Nothing, "the acceptor could not be started again");
+                Assert.That(() => Connect(second), Throws.Nothing,
+                    "the listener after the failing one does not listen after Start");
+            });
+        }
+        finally
+        {
+            logs.Fails = false;
+            Connections(reactors[0]).TryRemove(-1, out _);
+            reactors.ForEach(reactor => reactor.Shutdown());
+            acceptor.Dispose();
         }
     }
 
