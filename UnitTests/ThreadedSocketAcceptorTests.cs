@@ -863,7 +863,8 @@ BeginString = FIX.4.4
             logs.Fails = false;
             try { acceptor.Stop(true); }
             catch (ObjectDisposedException) { /* the test has disposed it */ }
-            acceptor.Dispose();
+            try { acceptor.Dispose(); }
+            catch (InvalidOperationException) { /* the store that fails to close, if it had not failed yet */ }
 
             // When a leak is present, keep it from outliving the test that found it.
             foreach (Session session in sessions)
