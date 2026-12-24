@@ -449,9 +449,18 @@ public class ThreadedSocketAcceptor : IAcceptor
             if( IsStarted )
             {
                 IsStarted = false;
-                StopAcceptingConnections();
-                LogoutAllSessions(force);
-                ShutdownReactors();
+                // FP Enhancement: 2026-12-24 — a step that throws no longer skips the steps after it. The acceptor
+                // already counts as stopped, so nothing went back to them: the listeners were never shut down, and
+                // a later Start did not listen. The first failure is thrown again at the end.
+                ExceptionDispatchInfo? firstFailure = null;
+                foreach (Action step in new Action[]
+                    { StopAcceptingConnections, () => LogoutAllSessions(force), ShutdownReactors })
+                {
+                    try { step(); }
+                    catch (Exception e) { firstFailure ??= ExceptionDispatchInfo.Capture(e); }
+                }
+
+                firstFailure?.Throw();
             }
         }
     }
@@ -620,15 +629,19 @@ public class ThreadedSocketAcceptor : IAcceptor
         {
             if (disposing)
             {
-                Stop();
+                // FP Enhancement: 2026-12-24 — a Stop that throws no longer keeps the sessions and the logs open. The
+                // finally below marks the acceptor disposed, so a second Dispose did not release them either.
+                ExceptionDispatchInfo? firstFailure = null;
+                try { Stop(); }
+                catch (Exception e) { firstFailure = ExceptionDispatchInfo.Capture(e); }
                 // Take _sync around the session-collection teardown so a concurrent
                 // CreateSession/RemoveSession (which lock _sync) cannot mutate _sessions
                 // mid-enumeration. Stop() is invoked outside the lock — the acceptor lock is
                 // non-reentrant and Stop() takes it internally.
-                ExceptionDispatchInfo? firstFailure;
                 lock (_sync)
                 {
-                    firstFailure = DisposeSessions();
+                    ExceptionDispatchInfo? closeFailure = DisposeSessions();
+                    firstFailure ??= closeFailure;
                     _sessions.Clear();
                 }
                 _logFactoryAdapter?.Dispose();
