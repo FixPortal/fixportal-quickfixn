@@ -700,9 +700,13 @@ BeginString = FIX.4.4
     }
 
     // Logs that work until Fails is set, and from then on throw on every write.
-    private sealed class FailingLogFactory(Exception? failure = null) : ILogFactory
+    private sealed class FailingLogFactory(Func<Exception>? failure = null) : ILogFactory
     {
-        public readonly Exception Failure = failure ?? new IOException("log unavailable");
+        private readonly Func<Exception> _newFailure = failure ?? (() => new IOException("log unavailable"));
+
+        /// <summary>A new failure for every write, in the order in which they were thrown.</summary>
+        public List<Exception> Thrown { get; } = [];
+
         public volatile bool Fails;
         private int _open;
 
@@ -725,8 +729,11 @@ BeginString = FIX.4.4
 
             private void Write()
             {
-                if (_owner.Fails)
-                    throw _owner.Failure;
+                if (!_owner.Fails)
+                    return;
+                Exception failure = _owner._newFailure();
+                _owner.Thrown.Add(failure);
+                throw failure;
             }
 
             public void Clear() => Write();
@@ -787,7 +794,7 @@ BeginString = FIX.4.4
 
             Assert.Multiple(() =>
             {
-                Assert.That(thrown, Is.SameAs(logs.Failure), "the caller did not get the failure of the log");
+                Assert.That(thrown, Is.AnyOf(logs.Thrown.ToArray()), "the caller did not get a failure of the log");
                 Assert.That(acceptor.IsStarted, Is.False, "the acceptor still counts as started");
                 Assert.That(Reactors(acceptor).Select(reactor => reactor.ReactorState),
                     Has.All.EqualTo(ThreadedSocketReactor.State.SHUTDOWN_COMPLETE), "a listener was not shut down");
@@ -815,8 +822,9 @@ BeginString = FIX.4.4
     public void DisposeThatMeetsAStopThatThrowsStillReleasesEverything(bool logIsDisposed)
     {
         SessionSettings settings = TwoSessions();
-        var logs = new FailingLogFactory(logIsDisposed ? new ObjectDisposedException("log") : null);
-        var stores = new FailingCloseStoreFactory(failures: 0);
+        var logs = new FailingLogFactory(logIsDisposed ? () => new ObjectDisposedException("log") : null);
+        // One store fails to close: a failure that comes after the one of the Stop, and must not replace it.
+        var stores = new FailingCloseStoreFactory();
         var acceptor = new ThreadedSocketAcceptor(new NullApplication(), stores, settings, logs);
         List<Session> sessions = [.. settings.GetSessions().Select(id => Session.LookupSession(id)!)];
 
@@ -832,12 +840,13 @@ BeginString = FIX.4.4
 
             Assert.Multiple(() =>
             {
-                Assert.That(thrown, logIsDisposed ? Is.Null : Is.SameAs(logs.Failure),
+                Assert.That(thrown, logIsDisposed ? Is.Null : Is.AnyOf(logs.Thrown.ToArray()),
                     "the caller did not get the failure of the Stop, or got an ObjectDisposedException");
                 Assert.That(sessions.Select(session => session.Disposed), Has.All.True, "a session was not disposed");
                 Assert.That(sessions.Select(session => Session.LookupSession(session.SessionID)), Has.All.Null,
                     "a session is still registered");
-                Assert.That(stores.Stores.Select(store => store.Closed), Has.All.True, "a store was not closed");
+                Assert.That(stores.Thrown, Has.Count.EqualTo(1), "no store failed to close");
+                Assert.That(stores.Stores.Count(store => store.Closed), Is.EqualTo(1), "the other store was not closed");
                 Assert.That(acceptor.GetSessionIDs(), Is.Empty, "the acceptor still has its sessions");
                 Assert.That(Reactors(acceptor).Select(reactor => reactor.ReactorState),
                     Has.All.EqualTo(ThreadedSocketReactor.State.SHUTDOWN_COMPLETE), "a listener was not shut down");
