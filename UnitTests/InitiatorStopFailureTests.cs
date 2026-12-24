@@ -34,6 +34,7 @@ FileLogPath = {LogDir}
         return new SessionSettings(new StringReader(config));
     }
 
+    // Depends on file locking: on Windows an open log refuses this exclusive open. Not verified on other systems.
     private static void AssertNoLogIsOpen(string sender, string when)
     {
         string[] logs = Directory.GetFiles(LogDir, $"*-{sender}-*");
