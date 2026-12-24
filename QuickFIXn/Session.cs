@@ -21,7 +21,10 @@ namespace QuickFix;
 /// </summary>
 public partial class Session : IDisposable
 {
-    private static readonly Dictionary<SessionID, Session> Sessions = new();
+    // FP Enhancement: 2026-12-24 — every open session with the ID, oldest first; the last one is the registered one.
+    // With one entry for each ID, a newer session replaced an older one for good: when the newer one failed during
+    // its creation or was disposed, the older one, still open, was no longer registered.
+    private static readonly Dictionary<SessionID, List<Session>> Sessions = new();
     private static readonly HashSet<string> AdminMsgTypes = ["0", "A", "1", "2", "3", "4", "5"];
 
     private readonly object _sync = new();
@@ -337,7 +340,9 @@ public partial class Session : IDisposable
 
             lock (Sessions)
             {
-                Sessions[SessionID] = this;
+                if (!Sessions.TryGetValue(SessionID, out List<Session>? sameId))
+                    Sessions[SessionID] = sameId = [];
+                sameId.Add(this);
             }
 
             Application.OnCreate(SessionID);
@@ -348,15 +353,24 @@ public partial class Session : IDisposable
             try { _state.Dispose(); }
             catch (Exception) { /* the constructor's error is the one to report */ }
 
-            lock (Sessions)
-            {
-                // Only this session's own entry: a failure before the registration leaves another session's alone.
-                if (Sessions.TryGetValue(SessionID, out var current) && ReferenceEquals(current, this))
-                    Sessions.Remove(SessionID);
-            }
+            // Only this session's own entry: a failure before the registration leaves another session's alone.
+            Unregister();
 
             Disposed = true;
             throw;
+        }
+    }
+
+    // Takes out this session only. Another open session with the ID stays registered, or is the registered one again.
+    private void Unregister()
+    {
+        lock (Sessions)
+        {
+            if (!Sessions.TryGetValue(SessionID, out List<Session>? sameId))
+                return;
+            sameId.RemoveAll(session => ReferenceEquals(session, this));
+            if (sameId.Count == 0)
+                Sessions.Remove(SessionID);
         }
     }
 
@@ -370,8 +384,8 @@ public partial class Session : IDisposable
     public static Session? LookupSession(SessionID sessionId)
     {
         lock (Sessions) {
-            if (Sessions.TryGetValue(sessionId, out Session? result))
-                return result;
+            if (Sessions.TryGetValue(sessionId, out List<Session>? sameId))
+                return sameId[^1];
         }
 
         return null;
@@ -2729,12 +2743,8 @@ public partial class Session : IDisposable
             }
             finally
             {
-                lock (Sessions)
-                {
-                    // FP Enhancement: 2026-12-18 - Late disposal must not unregister the successor.
-                    if (Sessions.TryGetValue(SessionID, out var current) && ReferenceEquals(current, this))
-                        Sessions.Remove(SessionID);
-                }
+                // FP Enhancement: 2026-12-18 - Late disposal must not unregister the successor.
+                Unregister();
 
                 Disposed = true;
             }

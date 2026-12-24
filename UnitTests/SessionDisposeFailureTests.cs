@@ -38,4 +38,25 @@ public class SessionDisposeFailureTests
             dispose.Should().NotThrow("a second Dispose does not try to close the store again");
         }
     }
+
+    // Two live sessions with one ID: the newer one is the registered one. Disposing either leaves the other registered.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void DisposeOfOneOfTwoSessionsWithOneIdLeavesTheOtherRegistered(bool newerFirst)
+    {
+        var id = new SessionID("FIX.4.2", Guid.NewGuid().ToString("N"), "PEER");
+        using var older = new ReportSession(new NullApplication(), id: id);
+        using var newer = new ReportSession(new NullApplication(), id: id);
+        Session first = newerFirst ? newer : older;
+        Session second = newerFirst ? older : newer;
+
+        using (new AssertionScope())
+        {
+            Session.LookupSession(id).Should().BeSameAs(newer, "the newer session is the registered one");
+            first.Dispose();
+            Session.LookupSession(id).Should().BeSameAs(second, "the session that is still open must be registered");
+            second.Dispose();
+            Session.LookupSession(id).Should().BeNull("no session with the ID is left");
+        }
+    }
 }
