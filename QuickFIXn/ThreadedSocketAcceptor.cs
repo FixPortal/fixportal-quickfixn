@@ -646,8 +646,7 @@ public class ThreadedSocketAcceptor : IAcceptor
                 catch (Exception e) { firstFailure = ExceptionDispatchInfo.Capture(e); }
                 // Take _sync around the session-collection teardown so a concurrent
                 // CreateSession/RemoveSession (which lock _sync) cannot mutate _sessions
-                // mid-enumeration. Stop() is invoked outside the lock — the acceptor lock is
-                // non-reentrant and Stop() takes it internally.
+                // mid-enumeration.
                 lock (_sync)
                 {
                     ExceptionDispatchInfo? closeFailure = DisposeSessions();
