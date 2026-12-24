@@ -604,6 +604,56 @@ BeginString = FIX.4.4
         }
     }
 
+    private static void Connect(IPEndPoint endPoint)
+    {
+        using var client = new TcpClient();
+        client.Connect(endPoint);
+    }
+
+    [Test]
+    public void StartThatFailsOnOneListenerLeavesNoneListening()
+    {
+        // The test holds both ports until it knows which listener the acceptor starts last.
+        TcpListener[] blockers = [new(IPAddress.Loopback, 0), new(IPAddress.Loopback, 0)];
+        try
+        {
+            SessionSettings settings = TwoSessions();
+            foreach ((SessionID id, TcpListener blocker) in settings.GetSessions().Zip(blockers))
+            {
+                blocker.Start();
+                settings.Get(id).SetString(
+                    SessionSettings.SOCKET_ACCEPT_PORT, ((IPEndPoint)blocker.LocalEndpoint).Port.ToString());
+            }
+
+            using var acceptor = new ThreadedSocketAcceptor(
+                new NullApplication(), new MemoryStoreFactory(), settings, new NullLogFactory());
+            // Start goes through the listeners in this order. The port of the first is freed; the last one's stays taken.
+            List<IPEndPoint> endPoints = [.. acceptor.EndPoints()];
+            Assert.That(endPoints, Has.Count.EqualTo(2), "the sessions do not have a listener each");
+            TcpListener taken = blockers.Single(blocker => blocker.LocalEndpoint.Equals(endPoints[1]));
+            blockers.Single(blocker => blocker.LocalEndpoint.Equals(endPoints[0])).Stop();
+
+            Assert.That(acceptor.Start, Throws.InstanceOf<SocketException>());
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(acceptor.IsStarted, Is.False, "the acceptor counts as started");
+                Assert.That(() => Connect(endPoints[0]), Throws.InstanceOf<SocketException>(),
+                    "the listener that had started before the failure is still listening");
+
+                taken.Stop();
+                Assert.That(acceptor.Start, Throws.Nothing, "the acceptor could not be started after the port became free");
+                foreach (IPEndPoint endPoint in endPoints)
+                    Assert.That(() => Connect(endPoint), Throws.Nothing, $"{endPoint} does not accept a connection");
+            });
+        }
+        finally
+        {
+            foreach (TcpListener blocker in blockers)
+                blocker.Stop();
+        }
+    }
+
     [Test]
     public void AddSessionWhoseListenerCannotStartAddsNothing()
     {
