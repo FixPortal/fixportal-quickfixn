@@ -931,4 +931,160 @@ BeginString = FIX.4.4
             blocker.Stop();
         }
     }
+
+    // The non-session log of an acceptor is closed by its Dispose. Here that close waits until the test releases it,
+    // which holds a Dispose part way through.
+    private sealed class GatedCloseLogFactory : ILogFactory
+    {
+        public readonly ManualResetEventSlim Entered = new();
+        public readonly ManualResetEventSlim Release = new();
+
+        public ILog Create(SessionID sessionId) => new NullLog();
+        public ILog CreateNonSessionLog() => new Log(this);
+
+        private sealed class Log(GatedCloseLogFactory owner) : ILog
+        {
+            public void Clear() { }
+            public void OnIncoming(string msg) { }
+            public void OnOutgoing(string msg) { }
+            public void OnEvent(string s) { }
+
+            public void Dispose()
+            {
+                owner.Entered.Set();
+                owner.Release.Wait(TimeSpan.FromSeconds(60));
+            }
+        }
+    }
+
+    private sealed class RecordingStoreFactory : IMessageStoreFactory
+    {
+        public List<SessionID> Created { get; } = [];
+
+        public IMessageStore Create(SessionID sessionId)
+        {
+            Created.Add(sessionId);
+            return new MemoryStore();
+        }
+    }
+
+    // A port that was free a moment ago.
+    private static int FreePort()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    private static void AssertPortIsFree(int port, string message)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        try
+        {
+            Assert.That(() => listener.Start(), Throws.Nothing, message);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    // Runs the call on a second thread while a Dispose is part way through. Returns what the call threw, after both
+    // threads have ended. The gate is released when the call has ended or waits for the Dispose.
+    private static Exception? CallDuringDispose(ThreadedSocketAcceptor acceptor, GatedCloseLogFactory logs, Action call)
+    {
+        Exception? thrown = null;
+        Exception? disposeThrown = null;
+        var disposing = new Thread(() =>
+        {
+            try { acceptor.Dispose(); }
+            catch (Exception e) { disposeThrown = e; }
+        });
+        var calling = new Thread(() =>
+        {
+            try { call(); }
+            catch (Exception e) { thrown = e; }
+        });
+
+        disposing.Start();
+        try
+        {
+            Assert.That(logs.Entered.Wait(TimeSpan.FromSeconds(20)), Is.True, "Dispose did not reach the log");
+            calling.Start();
+            Assert.That(
+                SpinWait.SpinUntil(
+                    () => !calling.IsAlive || (calling.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                    TimeSpan.FromSeconds(20)),
+                Is.True, "the call neither ended nor waited");
+        }
+        finally
+        {
+            logs.Release.Set();
+            Assert.That(disposing.Join(TimeSpan.FromSeconds(30)), Is.True, "Dispose did not end");
+            if ((calling.ThreadState & ThreadState.Unstarted) == 0)
+                Assert.That(calling.Join(TimeSpan.FromSeconds(30)), Is.True, "the call did not end");
+        }
+
+        Assert.That(disposeThrown, Is.Null, "Dispose threw");
+        return thrown;
+    }
+
+    [Test]
+    public void StartWhileDisposeRunsIsRefusedAndBindsNothing()
+    {
+        SessionSettings settings = TwoSessions();
+        int port = FreePort();
+        foreach (SessionID id in settings.GetSessions())
+            settings.Get(id).SetString(SessionSettings.SOCKET_ACCEPT_PORT, port.ToString());
+        var logs = new GatedCloseLogFactory();
+        var acceptor = new ThreadedSocketAcceptor(new NullApplication(), new MemoryStoreFactory(), settings, logs);
+        try
+        {
+            Exception? thrown = CallDuringDispose(acceptor, logs, acceptor.Start);
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(thrown, Is.TypeOf<ObjectDisposedException>(), "Start was not refused");
+                AssertPortIsFree(port, "a listener was bound");
+                Assert.That(acceptor.Start, Throws.TypeOf<ObjectDisposedException>(), "Start after Dispose was not refused");
+            });
+        }
+        finally
+        {
+            // When a leak is present, keep it from outliving the test that found it.
+            foreach (ThreadedSocketReactor reactor in Reactors(acceptor))
+                reactor.Shutdown();
+        }
+    }
+
+    [Test]
+    public void AddSessionWhileDisposeRunsIsRefusedAndCreatesNothing()
+    {
+        SessionSettings settings = TwoSessions();
+        var id = new SessionID("FIX.4.4", "ctorleak", "late");
+        var logs = new GatedCloseLogFactory();
+        var stores = new RecordingStoreFactory();
+        var acceptor = new ThreadedSocketAcceptor(new NullApplication(), stores, settings, logs);
+        try
+        {
+            Exception? thrown = CallDuringDispose(acceptor, logs, () => acceptor.AddSession(id, new SettingsDictionary()));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(thrown, Is.TypeOf<ObjectDisposedException>(), "AddSession was not refused");
+                Assert.That(Session.LookupSession(id), Is.Null, "a session was registered");
+                Assert.That(stores.Created, Does.Not.Contain(id), "a store was created");
+                Assert.That(settings.Has(id), Is.False, "the settings of the session were added");
+                Assert.That(() => acceptor.AddSession(id, new SettingsDictionary()),
+                    Throws.TypeOf<ObjectDisposedException>(), "AddSession after Dispose was not refused");
+            });
+        }
+        finally
+        {
+            // When a leak is present, keep it from outliving the test that found it.
+            Session.LookupSession(id)?.Dispose();
+        }
+    }
 }
