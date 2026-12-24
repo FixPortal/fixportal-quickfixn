@@ -290,10 +290,16 @@ public class ThreadedSocketAcceptor : IAcceptor
     {
         lock (_sync)
         {
+            // FP Enhancement: 2026-12-24 — a listener that fails to shut down no longer leaves the ones after it
+            // running. The first failure is thrown again when all have been tried.
+            ExceptionDispatchInfo? firstFailure = null;
             foreach (AcceptorSocketDescriptor socketDescriptor in _socketDescriptorForAddress.Values)
             {
-                socketDescriptor.SocketReactor.Shutdown();
+                try { socketDescriptor.SocketReactor.Shutdown(); }
+                catch (Exception e) { firstFailure ??= ExceptionDispatchInfo.Capture(e); }
             }
+
+            firstFailure?.Throw();
         }
     }
 
@@ -668,6 +674,10 @@ public class ThreadedSocketAcceptor : IAcceptor
                 ExceptionDispatchInfo? firstFailure = null;
                 try { Stop(); }
                 catch (Exception e) { firstFailure = ExceptionDispatchInfo.Capture(e); }
+                // FP Enhancement: 2026-12-24 — Stop leaves the listeners alone when the acceptor does not count as
+                // started, and one can be running then: a failed Start whose own clean-up failed leaves it so.
+                try { ShutdownReactors(); }
+                catch (Exception e) { firstFailure ??= ExceptionDispatchInfo.Capture(e); }
                 ExceptionDispatchInfo? closeFailure = DisposeSessions();
                 firstFailure ??= closeFailure;
                 _sessions.Clear();
