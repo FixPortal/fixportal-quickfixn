@@ -89,4 +89,46 @@ public class SessionConstructorFailureTests
             Session.LookupSession(id).Should().BeSameAs(live, "a session that never registered must not unregister another");
         }
     }
+
+    // The two ways a session can fail after it has registered: in its constructor, and in the factory that built it.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SessionThatFailsAfterItRegisteredKeepsTheLiveSessionWithItsIdRegistered(bool inFactory)
+    {
+        SessionID id = NewId();
+        using var live = new ReportSession(new NullApplication(), id: id);
+        var app = new RefusingApplication();
+
+        Action create;
+        if (inFactory)
+        {
+            var settings = new SettingsDictionary();
+            settings.SetString(SessionSettings.USE_DATA_DICTIONARY, "N");
+            settings.SetString(SessionSettings.CONNECTION_TYPE, "acceptor");
+            settings.SetString(SessionSettings.START_TIME, "00:00:00");
+            settings.SetString(SessionSettings.END_TIME, "00:00:00");
+            // Refused when the settings are applied, after the session was constructed.
+            settings.SetString(SessionSettings.CHECK_LATENCY, "maybe");
+            create = () => new SessionFactory(new NullApplication(), new MemoryStoreFactory()).Create(id, settings);
+        }
+        else
+        {
+            create = () => _ = new ReportSession(app, new Store(resetFails: false), id: id);
+        }
+
+        using (new AssertionScope())
+        {
+            if (inFactory)
+            {
+                create.Should().Throw<ConfigError>();
+            }
+            else
+            {
+                create.Should().Throw<InvalidOperationException>().Which.Should().BeSameAs(Failure);
+                app.Seen.Should().NotBeSameAs(live, "the application is told about the new session");
+            }
+
+            Session.LookupSession(id).Should().BeSameAs(live, "the failed session must not unregister the live one");
+        }
+    }
 }
