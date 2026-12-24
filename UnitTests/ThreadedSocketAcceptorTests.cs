@@ -564,7 +564,7 @@ BeginString = FIX.4.4
                 {
                     while (stream.Read(buffer) > 0) { }
                 },
-                Throws.Nothing, "the connection of the removed session was left open");
+                Throws.Nothing, "the client did not see its connection close within the read timeout");
         });
     }
 
@@ -849,6 +849,13 @@ BeginString = FIX.4.4
         }
         finally
         {
+            // A test that failed early left the acceptor started. With a log that works, the session can be
+            // disconnected, so Dispose does not wait for it to log out.
+            logs.Fails = false;
+            try { acceptor.Stop(true); }
+            catch (ObjectDisposedException) { /* the test has disposed it */ }
+            acceptor.Dispose();
+
             // When a leak is present, keep it from outliving the test that found it.
             foreach (Session session in sessions)
                 session.Dispose();
