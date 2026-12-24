@@ -1154,4 +1154,45 @@ BeginString = FIX.4.4
             acceptor.Dispose();
         }
     }
+
+    // A subclass can reach Dispose(false), which marks the acceptor disposed and releases nothing.
+    private sealed class DisposeFalseAcceptor(SessionSettings settings)
+        : ThreadedSocketAcceptor(new NullApplication(), new MemoryStoreFactory(), settings, new NullLogFactory())
+    {
+        public void DisposeFalse() => Dispose(false);
+    }
+
+    [Test]
+    public void StartAndAddSessionAfterDisposeFalseAreRefused()
+    {
+        SessionSettings settings = TwoSessions();
+        int port = FreePort();
+        foreach (SessionID id in settings.GetSessions())
+            settings.Get(id).SetString(SessionSettings.SOCKET_ACCEPT_PORT, port.ToString());
+        List<SessionID> ids = [.. settings.GetSessions()];
+        var late = new SessionID("FIX.4.4", "ctorleak", "afterfalse");
+        var acceptor = new DisposeFalseAcceptor(settings);
+        try
+        {
+            acceptor.DisposeFalse();
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(acceptor.Start, Throws.TypeOf<ObjectDisposedException>()
+                    .With.Property(nameof(ObjectDisposedException.ObjectName)).EqualTo(nameof(DisposeFalseAcceptor)));
+                AssertPortIsFree(port, "a listener was bound");
+                Assert.That(() => acceptor.AddSession(late, new SettingsDictionary()),
+                    Throws.TypeOf<ObjectDisposedException>(), "AddSession was not refused");
+                Assert.That(Session.LookupSession(late), Is.Null, "a session was registered");
+            });
+        }
+        finally
+        {
+            // Dispose does nothing after Dispose(false), so the listeners and sessions are released here.
+            foreach (ThreadedSocketReactor reactor in Reactors(acceptor))
+                reactor.Shutdown();
+            foreach (SessionID id in ids.Append(late))
+                Session.LookupSession(id)?.Dispose();
+        }
+    }
 }
