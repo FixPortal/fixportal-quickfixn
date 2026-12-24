@@ -417,7 +417,19 @@ public class ThreadedSocketAcceptor : IAcceptor
             if (!IsStarted)
             {
                 LogonAllSessions();
-                StartAcceptingConnections();
+                // FP Enhancement: 2026-12-24 — a listener that cannot start no longer leaves the ones started before
+                // it listening. The acceptor does not count as started, so neither Stop nor Dispose closed them, nor
+                // the connections they went on accepting.
+                try
+                {
+                    StartAcceptingConnections();
+                }
+                catch
+                {
+                    try { ShutdownReactors(); }
+                    catch (Exception) { /* the error of the start is the one to report */ }
+                    throw;
+                }
                 IsStarted = true;
             }
         }

@@ -406,9 +406,16 @@ public class SocketReader : IDisposable
             // FP Enhancement: 2026-06-01 — Cancel before waiting; dispose CTS only after the in-flight ReadAsync unwinds to prevent ObjectDisposedException killing the reader thread.
             _readCancellationTokenSource.Cancel();
 
-            if (_currentReadTask is { IsCompleted: false })
-                _nonSessionLog.Log(LogLevel.Warning,
-                    "SocketReader: disposing with an in-flight ReadAsync; cancelling gracefully (ObjectDisposedException would have killed the reader thread without this fix).");
+            // FP Enhancement: 2026-12-24 — a log that throws must not leave this method. It runs as the client's thread
+            // ends, where nothing above catches: when the acceptor had already closed its logs, the
+            // ObjectDisposedException ended the process, and the connection below was never closed.
+            try
+            {
+                if (_currentReadTask is { IsCompleted: false })
+                    _nonSessionLog.Log(LogLevel.Warning,
+                        "SocketReader: disposing with an in-flight ReadAsync; cancelling gracefully (ObjectDisposedException would have killed the reader thread without this fix).");
+            }
+            catch (Exception) { }
 
             try
             {
@@ -424,7 +431,8 @@ public class SocketReader : IDisposable
             }
             catch (Exception ex)
             {
-                _nonSessionLog.Log(LogLevel.Warning, ex, "SocketReader: error during current read task cleanup.");
+                try { _nonSessionLog.Log(LogLevel.Warning, ex, "SocketReader: error during current read task cleanup."); }
+                catch (Exception) { }
             }
 
             _readCancellationTokenSource.Dispose();

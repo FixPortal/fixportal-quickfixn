@@ -137,6 +137,29 @@ public class SocketDisposalTests
         readTask.Wait(1000);
     }
 
+    // An acceptor's Dispose closes its logs. A client's thread that ends after that disposes its reader with nothing
+    // above it to catch, so an exception that leaves this Dispose ends the process.
+    [Test]
+    public void SocketReader_DisposeAfterTheLogsWereClosed_DoesNotThrowAndClosesTheConnection()
+    {
+        // A new folder for every run. Nothing in it is deleted.
+        string logDir = Path.Combine(
+            TestContext.CurrentContext.TestDirectory, "socket-disposal", Guid.NewGuid().ToString("N"));
+        var logSettings = new SessionSettings(new StringReader($"[DEFAULT]\nFileLogPath = {logDir}\n"));
+        var loggers = new LogFactoryAdapter(new FileLogFactory(logSettings));
+        var settings = new SocketSettings();
+        using var responder = new ClientHandlerThread(_acceptedClient!, 1, settings, null, loggers);
+        var reader = new SocketReader(_acceptedClient!, settings, responder, null, loggers);
+
+        // The client sends nothing: Read returns when its wait ends, and leaves its read in flight.
+        reader.Read();
+        loggers.Dispose();
+
+        Assert.That(reader.Dispose, Throws.Nothing, "the reader's Dispose threw the exception of the closed log");
+        _client!.ReceiveTimeout = 10_000;
+        Assert.That(_client.GetStream().Read(new byte[1]), Is.Zero, "the connection was not closed");
+    }
+
     [Test]
     public void HttpServer_DisposeAfterStart_DoesNotAbortItsThread()
     {
