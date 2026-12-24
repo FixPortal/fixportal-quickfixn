@@ -1087,4 +1087,71 @@ BeginString = FIX.4.4
             Session.LookupSession(id)?.Dispose();
         }
     }
+
+    // A Start that fails and cannot shut one of its listeners down leaves a listener running on an acceptor that does
+    // not count as started. The test makes that state by starting the listener itself.
+    [Test]
+    public void DisposeShutsDownAListenerOfAnAcceptorThatDoesNotCountAsStarted()
+    {
+        var acceptor = new ThreadedSocketAcceptor(
+            new NullApplication(), new MemoryStoreFactory(), TwoSessions(), new NullLogFactory());
+        ThreadedSocketReactor reactor = Reactors(acceptor).Single();
+        try
+        {
+            reactor.Start();
+            int port = ((IPEndPoint)reactor.Listener.LocalEndpoint).Port;
+
+            acceptor.Dispose();
+
+            AssertPortIsFree(port, "the listener is still bound");
+        }
+        finally
+        {
+            reactor.Shutdown();
+        }
+    }
+
+    // The first listener is made to fail its shutdown: without its TcpListener it throws, and the log that it reports
+    // that to throws too.
+    [Test]
+    public void DisposeShutsDownTheListenersAfterOneThatFailsToShutDown()
+    {
+        SessionSettings settings = TwoSessions();
+        foreach (SessionID id in settings.GetSessions())
+            settings.Get(id).SetString(SessionSettings.SOCKET_ACCEPT_PORT, FreePort().ToString());
+        var logs = new FailingLogFactory();
+        var acceptor = new ThreadedSocketAcceptor(new NullApplication(), new MemoryStoreFactory(), settings, logs);
+        List<ThreadedSocketReactor> reactors = [.. Reactors(acceptor)];
+        TcpListener? taken = null;
+        try
+        {
+            Assert.That(reactors, Has.Count.EqualTo(2), "the sessions do not have a listener each");
+            reactors.ForEach(reactor => reactor.Start());
+            int port = ((IPEndPoint)reactors[1].Listener.LocalEndpoint).Port;
+            FieldInfo field = typeof(ThreadedSocketReactor)
+                .GetField("_tcpListener", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            taken = (TcpListener)field.GetValue(reactors[0])!;
+            field.SetValue(reactors[0], null);
+            logs.Fails = true;
+
+            Exception? thrown = null;
+            try { acceptor.Dispose(); }
+            catch (Exception e) { thrown = e; }
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(logs.Thrown, Does.Contain(thrown), "the failure of the listener was not reported");
+                AssertPortIsFree(port, "the listener after the failing one is still bound");
+                Assert.That(Session.LookupSession(settings.GetSessions().First()), Is.Null, "a session is still registered");
+                Assert.That(logs.Open, Is.Zero, "a log was not closed");
+            });
+        }
+        finally
+        {
+            logs.Fails = false;
+            taken?.Stop();
+            reactors.ForEach(reactor => reactor.Shutdown());
+            acceptor.Dispose();
+        }
+    }
 }
