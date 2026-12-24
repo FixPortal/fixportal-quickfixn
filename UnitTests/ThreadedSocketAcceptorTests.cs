@@ -5,9 +5,11 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using QuickFix;
+using QuickFix.Fields;
 using QuickFix.Logger;
 using QuickFix.Store;
 
@@ -651,6 +653,156 @@ BeginString = FIX.4.4
         {
             foreach (TcpListener blocker in blockers)
                 blocker.Stop();
+        }
+    }
+
+    // Logs that work until Fails is set, and from then on throw on every write.
+    private sealed class FailingLogFactory(Exception? failure = null) : ILogFactory
+    {
+        public readonly Exception Failure = failure ?? new IOException("log unavailable");
+        public volatile bool Fails;
+        private int _open;
+
+        /// <summary>The logs that were created and are not closed.</summary>
+        public int Open => _open;
+
+        public ILog Create(SessionID sessionId) => new Log(this);
+        public ILog CreateNonSessionLog() => new Log(this);
+
+        private sealed class Log : ILog
+        {
+            private readonly FailingLogFactory _owner;
+            private int _closed;
+
+            public Log(FailingLogFactory owner)
+            {
+                _owner = owner;
+                Interlocked.Increment(ref owner._open);
+            }
+
+            private void Write()
+            {
+                if (_owner.Fails)
+                    throw _owner.Failure;
+            }
+
+            public void Clear() => Write();
+            public void OnIncoming(string msg) => Write();
+            public void OnOutgoing(string msg) => Write();
+            public void OnEvent(string s) => Write();
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _closed, 1) == 0)
+                    Interlocked.Decrement(ref _owner._open);
+            }
+        }
+    }
+
+    // Logs the session on as its peer would, without a connection.
+    private static void LogOn(Session session)
+    {
+        session.SetResponder(new SessionTestSupport.MockResponder());
+        var logon = new QuickFix.FIX44.Logon(new EncryptMethod(0), new HeartBtInt(30));
+        logon.Header.SetField(new SenderCompID(session.SessionID.TargetCompID));
+        logon.Header.SetField(new TargetCompID(session.SessionID.SenderCompID));
+        logon.Header.SetField(new MsgSeqNum(1));
+        logon.Header.SetField(new SendingTime(DateTime.UtcNow));
+        session.Next(logon.ConstructString());
+        Assert.That(session.IsLoggedOn, Is.True, "the session did not log on");
+    }
+
+    // The acceptor's listeners. Nothing public shows them.
+    private static IEnumerable<ThreadedSocketReactor> Reactors(ThreadedSocketAcceptor acceptor)
+    {
+        var descriptors = (Dictionary<IPEndPoint, AcceptorSocketDescriptor>)typeof(ThreadedSocketAcceptor)
+            .GetField("_socketDescriptorForAddress", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(acceptor)!;
+        return descriptors.Values.Select(descriptor => descriptor.SocketReactor);
+    }
+
+    // A session is logged on and its log throws on every write: Stop cannot disconnect it, and throws.
+    [Test]
+    public void StopThatThrowsStillShutsTheListenersDown()
+    {
+        SessionSettings settings = TwoSessions();
+        var logs = new FailingLogFactory();
+        var acceptor = new ThreadedSocketAcceptor(new NullApplication(), new MemoryStoreFactory(), settings, logs);
+        try
+        {
+            acceptor.Start();
+            LogOn(Session.LookupSession(settings.GetSessions().First())!);
+            logs.Fails = true;
+
+            Exception? thrown = Assert.Catch(() => acceptor.Stop(true));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(thrown, Is.SameAs(logs.Failure), "the caller did not get the failure of the log");
+                Assert.That(acceptor.IsStarted, Is.False, "the acceptor still counts as started");
+                Assert.That(Reactors(acceptor).Select(reactor => reactor.ReactorState),
+                    Has.All.EqualTo(ThreadedSocketReactor.State.SHUTDOWN_COMPLETE), "a listener was not shut down");
+                Assert.That(() => acceptor.Stop(true), Throws.Nothing, "a second Stop threw");
+
+                logs.Fails = false;
+                Assert.That(acceptor.Start, Throws.Nothing, "the acceptor could not be started again");
+                Assert.That(() => Connect((IPEndPoint)Reactors(acceptor).Single().Listener.LocalEndpoint), Throws.Nothing,
+                    "the acceptor does not listen after it was started again");
+            });
+        }
+        finally
+        {
+            // With a log that works, the session can be disconnected: Dispose does not wait for it to log out.
+            logs.Fails = false;
+            acceptor.Stop(true);
+            acceptor.Dispose();
+        }
+    }
+
+    // Each case takes the ten seconds that a Stop without force waits for the session to log out.
+    // false: the log throws an IOException. true: an ObjectDisposedException, which Dispose does not report.
+    [TestCase(false)]
+    [TestCase(true)]
+    public void DisposeThatMeetsAStopThatThrowsStillReleasesEverything(bool logIsDisposed)
+    {
+        SessionSettings settings = TwoSessions();
+        var logs = new FailingLogFactory(logIsDisposed ? new ObjectDisposedException("log") : null);
+        var stores = new FailingCloseStoreFactory(failures: 0);
+        var acceptor = new ThreadedSocketAcceptor(new NullApplication(), stores, settings, logs);
+        List<Session> sessions = [.. settings.GetSessions().Select(id => Session.LookupSession(id)!)];
+
+        try
+        {
+            acceptor.Start();
+            LogOn(sessions[0]);
+            logs.Fails = true;
+
+            Exception? thrown = null;
+            try { acceptor.Dispose(); }
+            catch (Exception e) { thrown = e; }
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(thrown, logIsDisposed ? Is.Null : Is.SameAs(logs.Failure),
+                    "the caller did not get the failure of the Stop, or got an ObjectDisposedException");
+                Assert.That(sessions.Select(session => session.Disposed), Has.All.True, "a session was not disposed");
+                Assert.That(sessions.Select(session => Session.LookupSession(session.SessionID)), Has.All.Null,
+                    "a session is still registered");
+                Assert.That(stores.Stores.Select(store => store.Closed), Has.All.True, "a store was not closed");
+                Assert.That(acceptor.GetSessionIDs(), Is.Empty, "the acceptor still has its sessions");
+                Assert.That(Reactors(acceptor).Select(reactor => reactor.ReactorState),
+                    Has.All.EqualTo(ThreadedSocketReactor.State.SHUTDOWN_COMPLETE), "a listener was not shut down");
+                Assert.That(logs.Open, Is.Zero, "a log was not closed");
+                Assert.That(acceptor.Dispose, Throws.Nothing, "a second Dispose threw");
+                Assert.That(() => acceptor.Stop(), Throws.TypeOf<ObjectDisposedException>(),
+                    "the acceptor does not count as disposed");
+            });
+        }
+        finally
+        {
+            // When a leak is present, keep it from outliving the test that found it.
+            foreach (Session session in sessions)
+                session.Dispose();
         }
     }
 
