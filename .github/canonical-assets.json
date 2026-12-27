@@ -2,8 +2,8 @@
   "schema": 1,
   "canonical": {
     "repository": "FixPortal/fixportal-agents-skills",
-    "commit": "7ce1ac9b71d7355989d63a7f8a17572f08c9f20a",
-    "syncedAt": "2026-12-25"
+    "commit": "f49d2c0a62fe0b122e7f8da6469710e67e2fd831",
+    "syncedAt": "2026-12-27"
   },
   "assets": [
     {
@@ -22,17 +22,17 @@
     },
     {
       "path": ".github/workflows/review-policy-guard.yml",
-      "sha256": "6dfac22474c5f685b7cb53a2eba67b3906e7d107475b93e7f9ccdcd2cc077d41",
+      "sha256": "d69a6c4b06e3b6123b3f921ce8740a3a2c9f1ec56237e5e4e4230750fd847b8d",
       "verbatim": false,
-      "commit": "7ce1ac9b71d7355989d63a7f8a17572f08c9f20a",
-      "syncedAt": "2026-12-25"
+      "commit": "f49d2c0a62fe0b122e7f8da6469710e67e2fd831",
+      "syncedAt": "2026-12-27"
     },
     {
       "path": ".github/workflows/review-tier.yml",
-      "sha256": "7b3638c8629bb5519b24c05dcc1f6eaff1a7b2ac2cdf3d202c3220753bbe7c2a",
+      "sha256": "4b556e6d130db24c23b462f6deb881eb6e309ef135eb8d47f20346037c6a0955",
       "verbatim": false,
-      "commit": "7ce1ac9b71d7355989d63a7f8a17572f08c9f20a",
-      "syncedAt": "2026-12-25"
+      "commit": "f49d2c0a62fe0b122e7f8da6469710e67e2fd831",
+      "syncedAt": "2026-12-27"
     },
     {
       "path": "scripts/summarize-stryker.ps1",
