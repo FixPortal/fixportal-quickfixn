@@ -2,16 +2,16 @@
   "schema": 1,
   "canonical": {
     "repository": "FixPortal/fixportal-agents-skills",
-    "commit": "f49d2c0a62fe0b122e7f8da6469710e67e2fd831",
-    "syncedAt": "2026-12-27"
+    "commit": "daa5ef3dde96443b19770acbffaa849bfb57cbad",
+    "syncedAt": "2026-12-29"
   },
   "assets": [
     {
       "path": ".github/scripts/assert_gate_coverage.py",
-      "sha256": "7820cbf066d16e5cda16cdc3c465b6b9afd8709e37ab2a2e77aec344dc79a1c8",
+      "sha256": "56e77303ac507e83994d0370384b4ef8fa991ee9bd2fdd72f03fa0ead9eec29d",
       "verbatim": true,
-      "commit": "df27e583199af75e8e5b5976e427ede615e350d1",
-      "syncedAt": "2026-11-29"
+      "commit": "daa5ef3dde96443b19770acbffaa849bfb57cbad",
+      "syncedAt": "2026-12-29"
     },
     {
       "path": ".github/scripts/assert_workflow_hygiene.py",
@@ -22,17 +22,17 @@
     },
     {
       "path": ".github/workflows/review-policy-guard.yml",
-      "sha256": "d69a6c4b06e3b6123b3f921ce8740a3a2c9f1ec56237e5e4e4230750fd847b8d",
+      "sha256": "e9a573d44a9a135806f61473cd5f10d028ddad99a23f6e0f164c2db5236b3233",
       "verbatim": false,
-      "commit": "f49d2c0a62fe0b122e7f8da6469710e67e2fd831",
-      "syncedAt": "2026-12-27"
+      "commit": "daa5ef3dde96443b19770acbffaa849bfb57cbad",
+      "syncedAt": "2026-12-29"
     },
     {
       "path": ".github/workflows/review-tier.yml",
-      "sha256": "4b556e6d130db24c23b462f6deb881eb6e309ef135eb8d47f20346037c6a0955",
+      "sha256": "04d6fa14647fe8234f815a93de95b6b1eaabf3a8ac1ddf48414a35fac29f5a13",
       "verbatim": false,
-      "commit": "f49d2c0a62fe0b122e7f8da6469710e67e2fd831",
-      "syncedAt": "2026-12-27"
+      "commit": "daa5ef3dde96443b19770acbffaa849bfb57cbad",
+      "syncedAt": "2026-12-29"
     },
     {
       "path": "scripts/summarize-stryker.ps1",
